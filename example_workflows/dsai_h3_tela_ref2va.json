@@ -1,5 +1,5 @@
 {
-  "id": "d2562852-a2a5-47f6-88b2-344ab4f2caa0",
+  "id": "860d06b9-beb0-441e-9da6-a4e0d433c5f9",
   "revision": 0,
   "last_node_id": 5,
   "last_link_id": 4,
@@ -80,37 +80,25 @@
           "type": "IMAGE",
           "link": 1,
           "shape": 7
-        },
-        {
-          "name": "参考图2",
-          "type": "IMAGE",
-          "link": null,
-          "shape": 7
-        },
-        {
-          "name": "参考图3",
-          "type": "IMAGE",
-          "link": null,
-          "shape": 7
         }
       ],
       "outputs": [
         {
-          "name": "画面",
+          "name": "images",
           "type": "IMAGE",
           "links": [
             2
           ]
         },
         {
-          "name": "声音",
+          "name": "audio",
           "type": "AUDIO",
           "links": [
             3
           ]
         },
         {
-          "name": "成片路径",
+          "name": "mp4",
           "type": "STRING",
           "links": []
         }
@@ -144,6 +132,10 @@
         "",
         "",
         "",
+        "",
+        "",
+        "",
+        "",
         ""
       ],
       "widgets_values_named": {
@@ -170,8 +162,12 @@
         "窗口混合": "自动",
         "窗口锚点": "本窗坐标 local",
         "种子": -1,
-        "参考视频路径": "",
-        "参考音频路径": "",
+        "参考视频1": "",
+        "参考视频2": "",
+        "参考视频3": "",
+        "参考音频1": "",
+        "参考音频2": "",
+        "参考音频3": "",
         "模型路径": "",
         "文本编码器路径": "",
         "视频VAE路径": "",

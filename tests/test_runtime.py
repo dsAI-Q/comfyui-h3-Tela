@@ -211,6 +211,18 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("none", [a for i, a in enumerate(args) if i and args[i - 1] == "--lora"])
         self.assertIn("x.safetensors:0.8:branch", args)
 
+    def test_window_args(self):
+        args = self._args(window_frames=39, window_overlap=17,
+                          window_blend="average", window_rope="global")
+        i = args.index("--window-frames")
+        self.assertEqual(args[i + 1], "39")
+        self.assertEqual(args[args.index("--window-overlap") + 1], "17")
+        self.assertEqual(args[args.index("--window-blend") + 1], "average")
+        self.assertEqual(args[args.index("--window-rope") + 1], "global")
+
+    def test_no_window_args_by_default(self):
+        self.assertNotIn("--window-frames", self._args())
+
     def test_old_engine_rejected(self):
         backend.cli_help = lambda exe, timeout=15: "render --prompt"
         with self.assertRaises(backend.TelaError):
@@ -244,3 +256,12 @@ class CheckpointRuleTests(unittest.TestCase):
                      "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
                      "viggle_remake_swap_pruned_int8_convrot.safetensors"):
             backend.validate_checkpoint_for_video(Path(name), "Ref2VA")
+
+class WindowTests(unittest.TestCase):
+    def test_window_validation(self):
+        backend.validate_window(1.0, 0, 0)          # 不分窗，随便
+        backend.validate_window(1.0, 39, 17)        # 正常
+        with self.assertRaises(backend.TelaError):
+            backend.validate_window(3.0, 39, 17)    # 分窗不支持 CFG>1
+        with self.assertRaises(backend.TelaError):
+            backend.validate_window(1.0, 22, 22)    # 重叠不能等于窗宽

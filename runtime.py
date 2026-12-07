@@ -37,12 +37,30 @@ PROGRESS_STEP = 32 * 1024 * 1024
 VERSION_RE = re.compile(r"sfumato tela (\S+) \(abi v(\d+)\)")
 
 
+def _console_write(text: str, error: bool = False) -> None:
+    """终端是 GBK、但 Python 被启动器设成 UTF-8 时，直接 print 中文会变乱码。
+    这种情况下按控制台代码页写字节，显示就正常了。"""
+    stream = sys.stderr if error else sys.stdout
+    try:
+        encoding = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if sys.platform == "win32" and encoding in ("utf8", "utf_8"):
+            import ctypes
+            if ctypes.windll.kernel32.GetConsoleOutputCP() == 936:
+                stream.flush()
+                stream.buffer.write((text + "\n").encode("cp936", "replace"))
+                stream.buffer.flush()
+                return
+    except Exception:
+        pass
+    print(text, file=stream, flush=True)
+
+
 def log(message: str) -> None:
-    print(f"{LOG_PREFIX} {message}", flush=True)
+    _console_write(f"{LOG_PREFIX} {message}")
 
 
 def _warn(message: str) -> None:
-    print(f"{LOG_PREFIX} {message}", file=sys.stderr, flush=True)
+    _console_write(f"{LOG_PREFIX} {message}", error=True)
 
 
 def exe_name() -> str:
@@ -217,16 +235,16 @@ def download(url: str, target: Path, progress=None) -> None:
                 log(f"下载中 {received // (1024 * 1024)} MB{pct}")
                 next_report += PROGRESS_STEP
     if header_length and received < total:
-        raise RuntimeError(f"下载不完整：{received} / {total} 字节，重跑会续传。")
+        raise RuntimeError(f"Incomplete download: {received} / {total} bytes; rerun to resume.")
 
 
 def verify_archive(archive: Path) -> None:
     if archive.suffix == ".zip":
         if not zipfile.is_zipfile(archive):
-            raise RuntimeError(f"下载的包不是有效 zip：{archive}")
+            raise RuntimeError(f"Downloaded file is not a valid zip: {archive}")
     else:
         if not tarfile.is_tarfile(archive):
-            raise RuntimeError(f"下载的包不是有效 tar.gz：{archive}")
+            raise RuntimeError(f"Downloaded file is not a valid tar.gz: {archive}")
 
 
 def extract(archive: Path, destination: Path) -> None:
@@ -236,18 +254,18 @@ def extract(archive: Path, destination: Path) -> None:
             for member in package.infolist():
                 name = member.filename
                 if name.startswith("/") or ".." in Path(name).parts or "\\" in name or ":" in name:
-                    raise RuntimeError(f"压缩包里有可疑路径：{name}")
+                    raise RuntimeError(f"Unsafe path in archive: {name}")
                 mode = member.external_attr >> 16
                 if mode and (mode & 0o170000) == 0o120000:      # 符号链接
-                    raise RuntimeError(f"压缩包里有符号链接：{name}")
+                    raise RuntimeError(f"Symlink inside archive: {name}")
             package.extractall(destination)
         return
     with tarfile.open(archive, "r:gz") as package:
         for member in package.getmembers():
             if member.name.startswith("/") or ".." in Path(member.name).parts:
-                raise RuntimeError(f"压缩包里有可疑路径：{member.name}")
+                raise RuntimeError(f"Unsafe path in archive: {member.name}")
             if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
-                raise RuntimeError(f"压缩包里有不支持的条目：{member.name}")
+                raise RuntimeError(f"Unsupported archive entry: {member.name}")
         package.extractall(destination)
 
 
@@ -301,8 +319,8 @@ class _InstallFileLock:
                 if find_executable() is not None:  # 别的进程已经装好了，不用等
                     return self
                 if time.time() > deadline:
-                    raise RuntimeError("另一个进程正在安装 tela，等了 30 分钟还没完成；"
-                                       f"可以删掉锁文件后重试：{self.path}")
+                    raise RuntimeError("Another process is installing tela and it has been 30 minutes; "
+                                       f"delete the lock file and retry: {self.path}")
                 time.sleep(3)
 
     def __exit__(self, *exc):
@@ -333,7 +351,7 @@ def ensure_runtime(force_update: bool = False, progress=None) -> Path:
 def _install_locked(progress) -> Path:
     name = archive_name()
     if not name:
-        raise RuntimeError("自动安装只支持 Windows x64 / Linux x86_64；请手动设置 TELA_EXECUTABLE。")
+        raise RuntimeError("Automatic install supports Windows x64 / Linux x86_64 only; set TELA_EXECUTABLE manually.")
 
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     downloads = RUNTIME_DIR / "downloads"
@@ -365,8 +383,8 @@ def _install_locked(progress) -> Path:
     if identity is None:
         shutil.rmtree(staging, ignore_errors=True)
         raise RuntimeError(
-            "解压后 tela 无法运行（可能是显卡驱动/CUDA 运行库缺失）。\n"
-            f"可以手动把官方 {name} 放到 {PLUGIN_DIR} 再重启 ComfyUI。")
+            "Extracted tela cannot start (GPU driver or CUDA runtime missing).\n"
+            f"Put the official {name} into {PLUGIN_DIR} and restart ComfyUI.")
     version, abi = identity
     destination = _runtime_dir_for(version)
     if destination.exists():
@@ -375,7 +393,7 @@ def _install_locked(progress) -> Path:
         except OSError as error:
             shutil.rmtree(staging, ignore_errors=True)
             raise RuntimeError(
-                f"旧版 tela 目录删不掉（{error}）。如果 ComfyUI 里还有任务在跑，等它跑完再更新。") from error
+                f"Could not remove the old tela folder ({error}). Wait for running jobs to finish, then retry.") from error
     try:
         staging.rename(destination)
     except OSError:                            # Windows 上 DLL 可能短暂被占用

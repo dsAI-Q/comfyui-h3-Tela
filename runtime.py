@@ -30,7 +30,7 @@ from pathlib import Path
 PLUGIN_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = PLUGIN_DIR / ".runtime"
 ACTIVE_FILE = RUNTIME_DIR / "active.json"
-LOG_PREFIX = "[dsai-h3-Tela]"
+LOG_PREFIX = "[comfyui-h3-Tela]"
 
 DOWNLOAD_CHUNK = 4 * 1024 * 1024
 PROGRESS_STEP = 32 * 1024 * 1024

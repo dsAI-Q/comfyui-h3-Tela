@@ -233,3 +233,14 @@ class ReadMp4Tests(unittest.TestCase):
             self.assertEqual(tuple(audio["waveform"].shape)[0], 1)
         finally:
             shutil.rmtree(work.name, ignore_errors=True)
+
+class CheckpointRuleTests(unittest.TestCase):
+    def test_image_checkpoint_rejected(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_checkpoint_for_video(Path("minimax_h3_image_pruned_int8_convrot.safetensors"), "Ref2VA")
+
+    def test_video_checkpoints_accepted(self):
+        for name in ("minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                     "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                     "viggle_remake_swap_pruned_int8_convrot.safetensors"):
+            backend.validate_checkpoint_for_video(Path(name), "Ref2VA")

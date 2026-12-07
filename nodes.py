@@ -176,9 +176,20 @@ class DsaiH3TelaSampler:
                 "文本编码器": (text_encoders or [""],),
                 "视频VAE": (video_vaes or [""],),
                 "音频VAE": (audio_vaes or [""],),
-                "LoRA": (loras,),
-                "LoRA强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "LoRA模式": (list(LORA_MODES),),
+                # LoRA 可以叠着挂（加速 + 人物 + 风格…）：tela 的 --lora 支持重复传
+                # 只有 LoRA1 默认显示，选了才长出下一个（前端脚本按需展开）
+                "LoRA1": (loras,),
+                "LoRA1强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "LoRA1模式": (list(LORA_MODES),),
+                "LoRA2": (loras,),
+                "LoRA2强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "LoRA2模式": (list(LORA_MODES),),
+                "LoRA3": (loras,),
+                "LoRA3强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "LoRA3模式": (list(LORA_MODES),),
+                "LoRA4": (loras,),
+                "LoRA4强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "LoRA4模式": (list(LORA_MODES),),
                 # 长视频分窗：0 = 交给 tela 自动（显存不够才分窗）
                 "窗口帧数": ("INT", {"default": 0, "min": 0, "max": 1000, "step": 1}),
                 "重叠帧数": ("INT", {"default": 0, "min": 0, "max": 500, "step": 1}),
@@ -219,7 +230,10 @@ class DsaiH3TelaSampler:
 
     def execute(self, 模式, 提示词, 宽, 高, 时长秒, 步数, 采样器, CFG, 种子,
                 显存预算, 内存上限MB, 声音, 模型, 文本编码器, 视频VAE, 音频VAE,
-                LoRA, LoRA强度, LoRA模式,
+                LoRA1=LORA_NONE, LoRA1强度=1.0, LoRA1模式="分支 branch（推荐）",
+                LoRA2=LORA_NONE, LoRA2强度=1.0, LoRA2模式="分支 branch（推荐）",
+                LoRA3=LORA_NONE, LoRA3强度=1.0, LoRA3模式="分支 branch（推荐）",
+                LoRA4=LORA_NONE, LoRA4强度=1.0, LoRA4模式="分支 branch（推荐）",
                 窗口帧数=0, 重叠帧数=0, 窗口混合="自动", 窗口锚点="本窗坐标 local",
                 首帧=None, 尾帧=None,
                 参考图1=None, 参考图2=None, 参考图3=None,
@@ -239,7 +253,6 @@ class DsaiH3TelaSampler:
             sampler_name = SAMPLERS.get(采样器, 采样器)
             vram_choice = VRAM_BUDGETS.get(显存预算, 显存预算)
             audio_arg = AUDIO_MODES.get(声音, "generate")
-            lora_mode = LORA_MODES.get(LoRA模式, "branch")
             window_frames = int(窗口帧数)
             window_overlap = int(重叠帧数)
             window_blend = WINDOW_BLENDS.get(窗口混合, "auto")
@@ -311,9 +324,25 @@ class DsaiH3TelaSampler:
                 audio_vae=backend.resolve_weight("vae", 音频VAE, 音频VAE路径),
             )
             backend.validate_checkpoint_for_video(weights["checkpoint"], short)
-            loras = []
-            if LoRA and LoRA != LORA_NONE:
-                loras.append((backend.resolve_weight("loras", LoRA, ""), float(LoRA强度), lora_mode))
+            # 多个 LoRA 叠加：加速 + 人物 + 风格…各自有自己的强度和模式
+            slots = (("LoRA1", LoRA1, LoRA1强度, LoRA1模式),
+                     ("LoRA2", LoRA2, LoRA2强度, LoRA2模式),
+                     ("LoRA3", LoRA3, LoRA3强度, LoRA3模式),
+                     ("LoRA4", LoRA4, LoRA4强度, LoRA4模式))
+            requested = []
+            for slot, name, strength, mode_choice in slots:
+                if not name or name == LORA_NONE:
+                    continue
+                requested.append((backend.resolve_weight("loras", name, ""),
+                                  float(strength), LORA_MODES.get(mode_choice, "branch")))
+            loras = backend.merge_loras(requested)
+            dropped = len(requested) - len(loras)
+            if dropped > 0:
+                log(f"LoRA 有 {dropped} 个是重复文件或强度 0，已跳过")
+            backend.validate_loras(weights["checkpoint"], loras)
+            if loras:
+                log(f"LoRA 共 {len(loras)} 个：" + "，".join(
+                    f"{path.name} ×{strength:g}（{kind}）" for path, strength, kind in loras))
 
             output = work / "tela_render.mp4"
             args = backend.build_command(

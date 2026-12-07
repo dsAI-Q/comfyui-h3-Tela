@@ -135,6 +135,11 @@ class DsaiH3TelaSampler:
     @classmethod
     def INPUT_TYPES(cls):
         checkpoints = backend.list_models("diffusion_models", ("h3", "minimax"))
+        # 这个节点只出视频：image checkpoint 会在加载 19 GB 权重后才报
+        # 「image-only checkpoint has no audio stream」，所以直接从下拉里拿掉
+        video_checkpoints = [n for n in checkpoints if "image" not in n.lower()]
+        if video_checkpoints:
+            checkpoints = video_checkpoints
         text_encoders = backend.list_models("text_encoders", ("qwen3vl", "minimax"))
         video_vaes = backend.list_models("vae", ("video_vae",))
         if not video_vaes:
@@ -222,7 +227,7 @@ class DsaiH3TelaSampler:
             ref_audio = Path(参考音频路径.strip().strip('"')) if 参考音频路径.strip() else None
             for label, path in (("参考视频", guide), ("参考音频", ref_audio)):
                 if path is not None and not path.is_file():
-                    raise backend.TelaError(f"{label}不存在：{path}")
+                    raise backend.TelaError(f"{label} not found: {path}")
             guide = _ascii_safe(guide, work, "参考视频")
             ref_audio = _ascii_safe(ref_audio, work, "参考音频")
 
@@ -244,7 +249,7 @@ class DsaiH3TelaSampler:
                     fixed = backend.frames_at_most(guide_frames)
                     if fixed <= 0:
                         raise backend.TelaError(
-                            f"参考视频只有 {guide_frames} 帧，太短（tela 最少 22 帧 / 约 0.92 秒）。")
+                            f"Guide video has only {guide_frames} frames; tela needs at least 22.")
                     log(f"参考视频只有 {guide_frames} 帧 → 时长自动改成 {fixed} 帧"
                         f"（{backend.seconds_for_frames(fixed):.2f} 秒）")
                     frames = fixed
@@ -255,6 +260,7 @@ class DsaiH3TelaSampler:
                 video_vae=backend.resolve_weight("vae", 视频VAE, 视频VAE路径),
                 audio_vae=backend.resolve_weight("vae", 音频VAE, 音频VAE路径),
             )
+            backend.validate_checkpoint_for_video(weights["checkpoint"], short)
             loras = []
             if LoRA and LoRA != LORA_NONE:
                 loras.append((backend.resolve_weight("loras", LoRA, ""), float(LoRA强度), lora_mode))
@@ -291,7 +297,7 @@ class DsaiH3TelaSampler:
             try:
                 shutil.move(str(output), str(saved))
             except OSError as error:
-                raise backend.TelaError(f"成片写不进输出目录 {out_root}：{error}") from error
+                raise backend.TelaError(f"Could not save the mp4 into {out_root}: {error}") from error
             log(f"成片：{saved}")
             return (images, audio, str(saved))
         finally:

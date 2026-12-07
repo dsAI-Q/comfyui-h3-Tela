@@ -38,7 +38,7 @@ python install.py
 | --- | --- |
 | `diffusion_models` | 一个 H3 视频 checkpoint（Ref2VA / FL2VA / image 任选其一） |
 | `text_encoders` | `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` |
-| `vae` | `minimax_h3_video_vae_fp16.safetensors`、`minimax_h3_video_vae_int8_convrot.safetensors`、`minimax_h3_audio_vae_fp32.safetensors` |
+| `vae` | `minimax_h3_video_vae_int8_convrot.safetensors`（**推荐，0.5.x 的解码器要 INT8**）、`minimax_h3_video_vae_fp16.safetensors`、`minimax_h3_audio_vae_fp32.safetensors` |
 | `loras` | 可选的 H3 加速 LoRA（如 Pika、TaoMate） |
 
 模型还没放进 ComfyUI？每个权重下拉框旁边都有对应的 `*_path` 输入，可以直接填绝对路径（比如复用已有的 tela-Studio 模型目录）。

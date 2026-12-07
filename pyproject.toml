@@ -1,5 +1,5 @@
 [project]
-name = "dsai-h3-tela"
+name = "comfyui-h3-tela"
 description = "MiniMax-H3 video generation for ComfyUI, powered by the sfumato-ai/tela engine"
 version = "0.1.0"
 license = { text = "MIT" }

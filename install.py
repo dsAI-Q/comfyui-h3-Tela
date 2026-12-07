@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
+
+# Manager 有时从别的目录调用，保证能找到同目录的 runtime.py
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from runtime import ensure_runtime, find_executable, log, runtime_info
 

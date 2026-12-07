@@ -42,6 +42,16 @@ LORA_MODES = {
     "融合 fold（INT8/BF16 基底）": "fold",
     "参考 ref": "ref",
 }
+WINDOW_BLENDS = {
+    "自动": "auto",
+    "平均": "average",
+    "固定上一窗": "pin",
+    "热身步进": "warmup",
+}
+WINDOW_ROPES = {
+    "本窗坐标 local": "local",
+    "全局坐标 global": "global",
+}
 LORA_NONE = "不挂 LoRA"
 
 
@@ -169,6 +179,11 @@ class DsaiH3TelaSampler:
                 "LoRA": (loras,),
                 "LoRA强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "LoRA模式": (list(LORA_MODES),),
+                # 长视频分窗：0 = 交给 tela 自动（显存不够才分窗）
+                "窗口帧数": ("INT", {"default": 0, "min": 0, "max": 1000, "step": 1}),
+                "重叠帧数": ("INT", {"default": 0, "min": 0, "max": 500, "step": 1}),
+                "窗口混合": (list(WINDOW_BLENDS),),
+                "窗口锚点": (list(WINDOW_ROPES),),
                 # 种子放最后：有的前端会额外塞一个“生成后控制”值，放最后才能保证前面参数不错位
                 "种子": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
             },
@@ -195,6 +210,7 @@ class DsaiH3TelaSampler:
     def execute(self, 模式, 提示词, 宽, 高, 时长秒, 步数, 采样器, CFG, 种子,
                 显存预算, 内存上限MB, 声音, 模型, 文本编码器, 视频VAE, 音频VAE,
                 LoRA, LoRA强度, LoRA模式,
+                窗口帧数=0, 重叠帧数=0, 窗口混合="自动", 窗口锚点="本窗坐标 local",
                 首帧=None, 尾帧=None, 参考图1=None, 参考图2=None, 参考图3=None,
                 参考视频路径="", 参考音频路径="", 模型路径="",
                 文本编码器路径="", 视频VAE路径="", 音频VAE路径=""):
@@ -210,6 +226,11 @@ class DsaiH3TelaSampler:
             vram_choice = VRAM_BUDGETS.get(显存预算, 显存预算)
             audio_arg = AUDIO_MODES.get(声音, "generate")
             lora_mode = LORA_MODES.get(LoRA模式, "branch")
+            window_frames = int(窗口帧数)
+            window_overlap = int(重叠帧数)
+            window_blend = WINDOW_BLENDS.get(窗口混合, "auto")
+            window_rope = WINDOW_ROPES.get(窗口锚点, "local")
+            backend.validate_window(float(CFG), window_frames, window_overlap)
 
             width = backend.align_dimension(宽)
             height = backend.align_dimension(高)
@@ -272,8 +293,13 @@ class DsaiH3TelaSampler:
                 seed=int(种子), sampler=sampler_name, cfg=float(CFG),
                 audio=audio_arg, vram_budget=plan["vram"], output=output, lora=loras,
                 pictures=pictures, guide=guide, ref_audio=ref_audio,
-                first_frame=first, last_frame=last, **weights,
+                first_frame=first, last_frame=last,
+                window_frames=window_frames, window_overlap=window_overlap,
+                window_blend=window_blend, window_rope=window_rope, **weights,
             )
+            if window_frames > 0:
+                log(f"长视频分窗：每窗 {window_frames} 帧，重叠 {window_overlap} 帧，"
+                    f"混合 {window_blend}，锚点 {window_rope}")
             log("命令：" + " ".join(f'"{a}"' if " " in a else a for a in args))
             state = {"pct": 0}
 

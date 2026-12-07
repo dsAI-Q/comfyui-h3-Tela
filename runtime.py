@@ -199,7 +199,8 @@ def download(url: str, target: Path, progress=None) -> None:
     mode = "ab" if offset and response.status == 206 else "wb"
     if mode == "wb":
         offset = 0
-    total = int(response.headers.get("Content-Length") or 0) + offset
+    header_length = int(response.headers.get("Content-Length") or 0)
+    total = header_length + offset
     received = offset
     next_report = (offset // PROGRESS_STEP + 1) * PROGRESS_STEP
     with target.open(mode) as handle:
@@ -215,6 +216,8 @@ def download(url: str, target: Path, progress=None) -> None:
                 pct = f" {received * 100 // total}%" if total else ""
                 log(f"下载中 {received // (1024 * 1024)} MB{pct}")
                 next_report += PROGRESS_STEP
+    if header_length and received < total:
+        raise RuntimeError(f"下载不完整：{received} / {total} 字节，重跑会续传。")
 
 
 def verify_archive(archive: Path) -> None:
@@ -234,12 +237,17 @@ def extract(archive: Path, destination: Path) -> None:
                 name = member.filename
                 if name.startswith("/") or ".." in Path(name).parts or "\\" in name or ":" in name:
                     raise RuntimeError(f"压缩包里有可疑路径：{name}")
+                mode = member.external_attr >> 16
+                if mode and (mode & 0o170000) == 0o120000:      # 符号链接
+                    raise RuntimeError(f"压缩包里有符号链接：{name}")
             package.extractall(destination)
         return
     with tarfile.open(archive, "r:gz") as package:
         for member in package.getmembers():
             if member.name.startswith("/") or ".." in Path(member.name).parts:
                 raise RuntimeError(f"压缩包里有可疑路径：{member.name}")
+            if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                raise RuntimeError(f"压缩包里有不支持的条目：{member.name}")
         package.extractall(destination)
 
 
@@ -260,6 +268,52 @@ def activate(executable: Path, version: str, abi: int) -> None:
 _install_lock = threading.Lock()
 
 
+class _InstallFileLock:
+    """跨进程锁：ComfyUI 启动和 install.py 同时跑时，別一起往同一个 zip 里写。"""
+
+    def __init__(self, path: Path, wait_seconds: int = 1800):
+        self.path = path
+        self.held = False
+        self.wait_seconds = wait_seconds
+
+    def __enter__(self):
+        deadline = time.time() + self.wait_seconds
+        while True:
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, str(os.getpid()).encode())
+                finally:
+                    os.close(fd)
+                self.held = True
+                return self
+            except FileExistsError:
+                try:
+                    age = time.time() - self.path.stat().st_mtime
+                except OSError:
+                    age = 0
+                if age > 1800:                     # 上次装崩了留下的锁
+                    try:
+                        self.path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                if find_executable() is not None:  # 别的进程已经装好了，不用等
+                    return self
+                if time.time() > deadline:
+                    raise RuntimeError("另一个进程正在安装 tela，等了 30 分钟还没完成；"
+                                       f"可以删掉锁文件后重试：{self.path}")
+                time.sleep(3)
+
+    def __exit__(self, *exc):
+        if self.held:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+        return False
+
+
 def ensure_runtime(force_update: bool = False, progress=None) -> Path:
     """Return a usable tela executable, downloading the official build if needed."""
     with _install_lock:
@@ -267,64 +321,82 @@ def ensure_runtime(force_update: bool = False, progress=None) -> Path:
             existing = find_executable()
             if existing is not None:
                 return existing
-        name = archive_name()
-        if not name:
-            raise RuntimeError("自动安装只支持 Windows x64 / Linux x86_64；请手动设置 TELA_EXECUTABLE。")
-
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        downloads = RUNTIME_DIR / "downloads"
-        downloads.mkdir(parents=True, exist_ok=True)
-        archive = downloads / name
+        with _InstallFileLock(RUNTIME_DIR / "install.lock") as lock:
+            if not lock.held and not force_update:
+                existing = find_executable()   # 等的这段时间别人装完了
+                if existing is not None:
+                    return existing
+            return _install_locked(progress)
 
-        # 用户按 README 手动放包：插件根目录或 .runtime 下同名包直接用
-        for manual in (PLUGIN_DIR / name, RUNTIME_DIR / name):
-            if manual.is_file() and not archive.is_file():
-                archive = manual
-                log(f"用现成的压缩包：{archive}")
-                break
 
-        if not archive.is_file() or archive.stat().st_size == 0:
-            url = latest_url(name)
-            log(f"没有找到 tela 引擎，自动下载官方最新版：{url}")
-            download(url, archive, progress)
-        verify_archive(archive)
+def _install_locked(progress) -> Path:
+    name = archive_name()
+    if not name:
+        raise RuntimeError("自动安装只支持 Windows x64 / Linux x86_64；请手动设置 TELA_EXECUTABLE。")
 
-        staging = RUNTIME_DIR / f"staging-{os.getpid()}"
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-        log("解压 tela 引擎…")
-        extract(archive, staging)
-        exe = staging / "bin" / exe_name()
-        identity = read_identity(exe)
-        if identity is None:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    downloads = RUNTIME_DIR / "downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+    archive = downloads / name
+
+    # 用户按 README 手动放包：插件根目录或 .runtime 下同名包直接用
+    manual_archive = False
+    for manual in (PLUGIN_DIR / name, RUNTIME_DIR / name):
+        if manual.is_file() and not archive.is_file():
+            archive = manual
+            manual_archive = True
+            log(f"用现成的压缩包：{archive}")
+            break
+
+    if not archive.is_file() or archive.stat().st_size == 0:
+        url = latest_url(name)
+        log(f"没有找到 tela 引擎，自动下载官方最新版：{url}")
+        download(url, archive, progress)
+    verify_archive(archive)
+
+    staging = RUNTIME_DIR / f"staging-{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    log("解压 tela 引擎…")
+    extract(archive, staging)
+    exe = staging / "bin" / exe_name()
+    identity = read_identity(exe)
+    if identity is None:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise RuntimeError(
+            "解压后 tela 无法运行（可能是显卡驱动/CUDA 运行库缺失）。\n"
+            f"可以手动把官方 {name} 放到 {PLUGIN_DIR} 再重启 ComfyUI。")
+    version, abi = identity
+    destination = _runtime_dir_for(version)
+    if destination.exists():
+        try:
+            shutil.rmtree(destination)
+        except OSError as error:
             shutil.rmtree(staging, ignore_errors=True)
             raise RuntimeError(
-                "解压后 tela 无法运行（可能是显卡驱动/CUDA 运行库缺失）。\n"
-                f"可以手动把官方 {name} 放到 {PLUGIN_DIR} 再重启 ComfyUI。")
-        version, abi = identity
-        destination = _runtime_dir_for(version)
-        if destination.exists():
-            shutil.rmtree(destination, ignore_errors=True)
+                f"旧版 tela 目录删不掉（{error}）。如果 ComfyUI 里还有任务在跑，等它跑完再更新。") from error
+    try:
+        staging.rename(destination)
+    except OSError:                            # Windows 上 DLL 可能短暂被占用
+        for delay in (0.2, 0.5, 1.0, 2.0):
+            time.sleep(delay)
+            try:
+                staging.rename(destination)
+                break
+            except OSError:
+                continue
+        else:
+            raise
+    exe = destination / "bin" / exe_name()
+    activate(exe, version, abi)
+    if not manual_archive:                     # 只删自己下的包；用户手动放的留着
         try:
-            staging.rename(destination)
-        except OSError:                            # Windows 上 DLL 可能短暂被占用
-            for delay in (0.2, 0.5, 1.0, 2.0):
-                time.sleep(delay)
-                try:
-                    staging.rename(destination)
-                    break
-                except OSError:
-                    continue
-            else:
-                raise
-        exe = destination / "bin" / exe_name()
-        activate(exe, version, abi)
-        try:
-            archive.unlink()                       # 装好就删包，省 595 MB
+            archive.unlink()
         except OSError:
             pass
-        log(f"tela {version} (abi v{abi}) 装好了：{exe}")
-        return exe
+    log(f"tela {version} (abi v{abi}) 装好了：{exe}")
+    return exe
 
 
 def ensure_runtime_async() -> None:

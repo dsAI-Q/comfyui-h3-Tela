@@ -193,8 +193,18 @@ class DsaiH3TelaSampler:
                 "参考图1": ("IMAGE",),
                 "参考图2": ("IMAGE",),
                 "参考图3": ("IMAGE",),
-                "参考视频路径": ("STRING", {"default": ""}),
-                "参考音频路径": ("STRING", {"default": ""}),
+                "参考图4": ("IMAGE",),
+                "参考图5": ("IMAGE",),
+                "参考图6": ("IMAGE",),
+                "参考图7": ("IMAGE",),
+                "参考图8": ("IMAGE",),
+                "参考图9": ("IMAGE",),
+                "参考视频1": ("STRING", {"default": ""}),
+                "参考视频2": ("STRING", {"default": ""}),
+                "参考视频3": ("STRING", {"default": ""}),
+                "参考音频1": ("STRING", {"default": ""}),
+                "参考音频2": ("STRING", {"default": ""}),
+                "参考音频3": ("STRING", {"default": ""}),
                 "模型路径": ("STRING", {"default": ""}),
                 "文本编码器路径": ("STRING", {"default": ""}),
                 "视频VAE路径": ("STRING", {"default": ""}),
@@ -203,7 +213,7 @@ class DsaiH3TelaSampler:
         }
 
     RETURN_TYPES = ("IMAGE", "AUDIO", "STRING")
-    RETURN_NAMES = ("画面", "声音", "成片路径")
+    RETURN_NAMES = ("images", "audio", "mp4")
     FUNCTION = "execute"
     CATEGORY = CATEGORY
 
@@ -211,9 +221,13 @@ class DsaiH3TelaSampler:
                 显存预算, 内存上限MB, 声音, 模型, 文本编码器, 视频VAE, 音频VAE,
                 LoRA, LoRA强度, LoRA模式,
                 窗口帧数=0, 重叠帧数=0, 窗口混合="自动", 窗口锚点="本窗坐标 local",
-                首帧=None, 尾帧=None, 参考图1=None, 参考图2=None, 参考图3=None,
-                参考视频路径="", 参考音频路径="", 模型路径="",
-                文本编码器路径="", 视频VAE路径="", 音频VAE路径=""):
+                首帧=None, 尾帧=None,
+                参考图1=None, 参考图2=None, 参考图3=None,
+                参考图4=None, 参考图5=None, 参考图6=None,
+                参考图7=None, 参考图8=None, 参考图9=None,
+                参考视频1="", 参考视频2="", 参考视频3="",
+                参考音频1="", 参考音频2="", 参考音频3="",
+                模型路径="", 文本编码器路径="", 视频VAE路径="", 音频VAE路径=""):
         work = Path(tempfile.mkdtemp(prefix="dsai_h3_tela_", dir=str(_temp_root())))
         progress = _comfy_progress()
         try:
@@ -237,25 +251,39 @@ class DsaiH3TelaSampler:
             frames = backend.frames_for_seconds(时长秒)
 
             pictures = []
-            for index, image in enumerate((参考图1, 参考图2, 参考图3), start=1):
+            for index, image in enumerate(
+                    (参考图1, 参考图2, 参考图3, 参考图4, 参考图5,
+                     参考图6, 参考图7, 参考图8, 参考图9), start=1):
                 if image is None:
                     continue
                 pictures.append(_save_image(image, work / f"picture_{index}.png"))
             first = _save_image(首帧, work / "first.png") if 首帧 is not None else None
             last = _save_image(尾帧, work / "last.png") if 尾帧 is not None else None
 
-            guide = Path(参考视频路径.strip().strip('"')) if 参考视频路径.strip() else None
-            ref_audio = Path(参考音频路径.strip().strip('"')) if 参考音频路径.strip() else None
-            for label, path in (("参考视频", guide), ("参考音频", ref_audio)):
-                if path is not None and not path.is_file():
-                    raise backend.TelaError(f"{label} not found: {path}")
-            guide = _ascii_safe(guide, work, "参考视频")
-            ref_audio = _ascii_safe(ref_audio, work, "参考音频")
+            guides = []
+            for index, text in enumerate((参考视频1, 参考视频2, 参考视频3), start=1):
+                text = (text or "").strip().strip('"')
+                if not text:
+                    continue
+                path = Path(text)
+                if not path.is_file():
+                    raise backend.TelaError(f"参考视频{index} not found: {path}")
+                guides.append(_ascii_safe(path, work, f"参考视频{index}"))
+
+            ref_audios = []
+            for index, text in enumerate((参考音频1, 参考音频2, 参考音频3), start=1):
+                text = (text or "").strip().strip('"')
+                if not text:
+                    continue
+                path = Path(text)
+                if not path.is_file():
+                    raise backend.TelaError(f"参考音频{index} not found: {path}")
+                ref_audios.append(_ascii_safe(path, work, f"参考音频{index}"))
 
             # 组合错了先在这里说清楚，别等 tela 报一句难懂的 inputs: ...
-            backend.validate_mode_inputs(short, pictures=pictures, guide=guide, ref_audio=ref_audio,
+            backend.validate_mode_inputs(short, pictures=pictures, guides=guides, ref_audios=ref_audios,
                                          first_frame=first, last_frame=last)
-            if short == "Ref2VA" and not (pictures or guide or ref_audio):
+            if short == "Ref2VA" and not (pictures or guides or ref_audios):
                 log("多模态参考没接任何参考 → 按文生视频（T2VA）跑")
 
             # 先看这台机器还有多少显存/内存，按预算跑，别把电脑拖死
@@ -263,9 +291,10 @@ class DsaiH3TelaSampler:
             plan = backend.plan_memory(vram_choice, 内存上限MB)
             log("资源预算：" + backend.describe_plan(plan))
 
-            # 参考视频比请求时长短时，输出帧数会被 tela 拒绝
+            # 参考视频比请求时长短时，输出帧数会被 tela 拒绝（按最短的那段算）
+            guide = guides[0] if guides else None
             if guide is not None:
-                guide_frames = backend.video_frames(guide)
+                guide_frames = min(backend.video_frames(g) for g in guides)
                 if guide_frames > 0 and frames > guide_frames:
                     fixed = backend.frames_at_most(guide_frames)
                     if fixed <= 0:
@@ -292,7 +321,7 @@ class DsaiH3TelaSampler:
                 width=width, height=height, frames=frames, steps=int(步数),
                 seed=int(种子), sampler=sampler_name, cfg=float(CFG),
                 audio=audio_arg, vram_budget=plan["vram"], output=output, lora=loras,
-                pictures=pictures, guide=guide, ref_audio=ref_audio,
+                pictures=pictures, guides=guides, ref_audios=ref_audios,
                 first_frame=first, last_frame=last,
                 window_frames=window_frames, window_overlap=window_overlap,
                 window_blend=window_blend, window_rope=window_rope, **weights,
@@ -301,18 +330,25 @@ class DsaiH3TelaSampler:
                 log(f"长视频分窗：每窗 {window_frames} 帧，重叠 {window_overlap} 帧，"
                     f"混合 {window_blend}，锚点 {window_rope}")
             log("命令：" + " ".join(f'"{a}"' if " " in a else a for a in args))
-            state = {"pct": 0}
+            # tela CLI 不吐百分比，这里只能按「时间 + 阶段」估算：
+            # 每 2 秒挪 1 格到 90，跑完跳到 95，读回画面后 99。别指望它和真实进度一致。
+            state = {"pct": 0, "ticks": 0}
 
             def tick():
                 backend.raise_if_interrupted()      # 用户点取消就抛异常，run_tela 会杀掉 tela
-                if progress is None or state["pct"] >= 99:
+                state["ticks"] += 1
+                if progress is None or state["ticks"] % 4 or state["pct"] >= 90:
                     return
                 state["pct"] += 1
                 progress.update(state["pct"])
 
             backend.run_tela(args, work / "tela.log", progress=tick, env=plan["env"])
+            if progress:
+                progress.update(95)
 
             images, audio = backend.read_mp4(output)
+            if progress:
+                progress.update(99)
             stamp = time.strftime("%Y%m%d-%H%M%S")
             out_root = _output_root()
             saved = out_root / f"h3_tela_{stamp}.mp4"

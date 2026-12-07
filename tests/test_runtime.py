@@ -177,8 +177,8 @@ class ModeRuleTests(unittest.TestCase):
 
     def test_ref2va_audio_needs_visual(self):
         with self.assertRaises(backend.TelaError):
-            backend.validate_mode_inputs("Ref2VA", ref_audio=Path("a.wav"))
-        backend.validate_mode_inputs("Ref2VA", ref_audio=Path("a.wav"), pictures=[Path("p.png")])
+            backend.validate_mode_inputs("Ref2VA", ref_audios=[Path("a.wav")])
+        backend.validate_mode_inputs("Ref2VA", ref_audios=[Path("a.wav")], pictures=[Path("p.png")])
         backend.validate_mode_inputs("Ref2VA")          # 空参考 = 文生视频，允许
 
 

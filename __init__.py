@@ -3,7 +3,7 @@
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 from .runtime import ensure_runtime_async, find_executable, log, runtime_info
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 try:
     # 只在真正的 ComfyUI 里自动装（单元测试/单独导入时不动网络）

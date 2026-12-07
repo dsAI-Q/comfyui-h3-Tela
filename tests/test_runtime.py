@@ -138,9 +138,6 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(first, second)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
 class GuideFrameTests(unittest.TestCase):
     def test_at_most(self):
         self.assertEqual(backend.frames_at_most(21), 0)
@@ -211,6 +208,17 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("none", [a for i, a in enumerate(args) if i and args[i - 1] == "--lora"])
         self.assertIn("x.safetensors:0.8:branch", args)
 
+    def test_multiple_loras_are_all_passed(self):
+        args = self._args(lora=[(Path("accel.safetensors"), 1.0, "branch"),
+                                (Path("style.safetensors"), 0.6, "branch"),
+                                (Path("face.safetensors"), 0.9, "fold")])
+        specs = [a for i, a in enumerate(args) if i and args[i - 1] == "--lora"]
+        self.assertEqual(specs, ["accel.safetensors:1:branch",
+                                 "style.safetensors:0.6:branch",
+                                 "face.safetensors:0.9:fold"])
+        self.assertNotIn("none", specs)
+        self.assertEqual(args.count("--lora"), 3)
+
     def test_window_args(self):
         args = self._args(window_frames=39, window_overlap=17,
                           window_blend="average", window_rope="global")
@@ -257,6 +265,40 @@ class CheckpointRuleTests(unittest.TestCase):
                      "viggle_remake_swap_pruned_int8_convrot.safetensors"):
             backend.validate_checkpoint_for_video(Path(name), "Ref2VA")
 
+class LoraStackTests(unittest.TestCase):
+    def test_merge_keeps_order_and_skips_duplicates_and_zero(self):
+        entries = [(Path("a.safetensors"), 1.0, "branch"),
+                   (Path("b.safetensors"), 0.6, "branch"),
+                   (Path("a.safetensors"), 0.9, "branch"),
+                   (Path("c.safetensors"), 0.0, "branch")]
+        merged = backend.merge_loras(entries)
+        self.assertEqual([p.name for p, _, _ in merged], ["a.safetensors", "b.safetensors"])
+        self.assertEqual([s for _, s, _ in merged], [1.0, 0.6])
+
+    def test_fold_on_quantized_checkpoint_rejected(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_loras(Path("minimax-h3-ref2va-int4.safetensors"),
+                                   [(Path("x.safetensors"), 1.0, "fold")])
+        with self.assertRaises(backend.TelaError):
+            backend.validate_loras(Path("minimax-h3-ref2va-nvfp4.safetensors"),
+                                   [(Path("y.safetensors"), 1.0, "fold")])
+
+    def test_fold_on_int8_base_ok(self):
+        backend.validate_loras(
+            Path("minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
+            [(Path("x.safetensors"), 1.0, "fold")])
+
+    def test_branch_always_ok(self):
+        backend.validate_loras(Path("minimax-h3-ref2va-int4.safetensors"),
+                               [(Path("x.safetensors"), 1.0, "branch"),
+                                (Path("y.safetensors"), 0.7, "branch")])
+
+    def test_ref_mode_requires_codec_tokens(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_loras(Path("base.safetensors"),
+                                   [(Path("codecopsd.safetensors"), 1.0, "ref")])
+
+
 class WindowTests(unittest.TestCase):
     def test_window_validation(self):
         backend.validate_window(1.0, 0, 0)          # 不分窗，随便
@@ -265,3 +307,7 @@ class WindowTests(unittest.TestCase):
             backend.validate_window(3.0, 39, 17)    # 分窗不支持 CFG>1
         with self.assertRaises(backend.TelaError):
             backend.validate_window(1.0, 22, 22)    # 重叠不能等于窗宽
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

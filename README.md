@@ -39,7 +39,7 @@ python install.py
 | `diffusion_models` | 一个 H3 **视频** checkpoint（ref2va / fl2va）。`*_image_*` 是出静图的，节点会把它从下拉里过滤掉 |
 | `text_encoders` | `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` |
 | `vae` | `minimax_h3_video_vae_int8_convrot.safetensors`（**推荐，0.5.x 的解码器要 INT8**）、`minimax_h3_video_vae_fp16.safetensors`、`minimax_h3_audio_vae_fp32.safetensors` |
-| `loras` | 可选的 H3 加速 LoRA（如 Pika、TaoMate） |
+| `loras` | 可选的 H3 LoRA：加速（Pika / TaoMate / LightX2V）、人物、风格、滑块类都行；节点支持**同时挂多个** |
 
 模型还没放进 ComfyUI？每个权重下拉框旁边都有对应的 `*_path` 输入，可以直接填绝对路径（比如复用已有的 tela-Studio 模型目录）。
 
@@ -110,6 +110,25 @@ python install.py
 **参考视频比请求时长短时**，插件会自动把时长压到参考视频的长度（tela 的要求，否则会报
 `remake guide has N frames, M needed`）。
 
+
+## 多个 LoRA 同时挂（加速 + 人物 + 风格）
+
+tela 的 `--lora` 是可重复参数，插件把它拆成了 4 个槽位：`LoRA1` / `LoRA2` / `LoRA3` / `LoRA4`，每个槽有自己的强度和模式。
+
+- 节点默认只显示 `LoRA1`，选了一个 LoRA 才会长出 `LoRA2`，依次到第 4 个
+- 每个槽的强度单独调（加速类 1.0，风格/人物类 0.6~0.8 常见）
+- 「模式」默认 `分支 branch（推荐）`；**INT4 / NVFP4 基底只能用 branch**，fold 要融进权重而量化过的权重融不了
+- 同一个文件选两次、或强度填 0，会被自动跳过（日志里会写「已跳过」）
+
+典型组合：
+
+| 目的 | 槽位 |
+| --- | --- |
+| 加速 + 风格 | `LoRA1` = 4 步加速 LoRA（branch, 1.0）＋ `LoRA2` = 电影感/风格 LoRA（branch, 0.6~0.8） |
+| 加速 + 人物 | `LoRA1` = 加速 LoRA（branch）＋ `LoRA2` = 人物 LoRA（branch, 0.8） |
+| 只加速 | 只填 `LoRA1`，其余保持「不挂 LoRA」 |
+
+每个 branch LoRA 会额外吃显存（小的约 0.2 GB，几 GB 的大 LoRA 就按大小算），显存紧就把「显存预算」降一档。
 
 ## 关于进度条
 

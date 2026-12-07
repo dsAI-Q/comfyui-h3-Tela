@@ -1,0 +1,10 @@
+# runtime downloaded by the plugin
+.runtime/
+# python
+__pycache__/
+*.pyc
+# test scratch
+tests/tmp*/
+tests/_tmp*/
+_tela_test_*/
+*.log

@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -38,6 +39,13 @@ def align_frames(value: int, minimum: int = 22) -> int:
         return 22
     k = (value - 5 + 16) // 17
     return 17 * k + 5
+
+
+def frames_at_most(value: int) -> int:
+    """不超过 value 的最大 17k+5 帧；不足 22 帧返回 0（Viggle 的输出不能比引导视频长）。"""
+    if value < 22:
+        return 0
+    return 17 * ((value - 5) // 17) + 5
 
 
 def frames_for_seconds(seconds: float) -> int:
@@ -225,7 +233,30 @@ def resolve_weight(folder: str, chosen: str, override: str) -> Path:
         raise TelaError(f"找不到模型 {chosen}（{folder}）：{error}")
 
 
-# ------------------------------------------------------------- command
+# ------------------------------------------------------------- mode rules
+
+def validate_mode_inputs(mode: str, *, pictures=(), guide=None, ref_audio=None,
+                         first_frame=None, last_frame=None) -> None:
+    """把 tela 会报得很难懂的组合，在本地先挡下来并说清楚。"""
+    pictures = list(pictures)
+    if mode == "T2VA":
+        if pictures or guide or ref_audio or first_frame or last_frame:
+            raise TelaError("T2VA 是纯文生视频：参考图 / 参考视频 / 参考音频 / 首尾帧都不能接。")
+        return
+    if mode == "FL2VA":
+        if not first_frame:
+            raise TelaError("FL2VA 要接一张 first_frame（首帧）；只想要尾帧做不到，tela 的首帧是必填。")
+        if pictures or guide or ref_audio:
+            raise TelaError("FL2VA 只能接首尾帧，不能同时接参考图 / 参考视频 / 参考音频；"
+                            "要用参考请切到 Ref2VA。")
+        return
+    if mode == "Ref2VA":
+        if first_frame or last_frame:
+            raise TelaError("Ref2VA 不能接首尾帧（tela 会拒绝）；首尾帧请切到 FL2VA。")
+        if ref_audio and not (pictures or guide):
+            raise TelaError("参考音频要配一张参考图或一段参考视频，单独放音频 tela 不认。")
+
+
 
 def build_command(
     *, executable: Path, prompt: str, mode: str, width: int, height: int, frames: int,
@@ -236,6 +267,11 @@ def build_command(
     first_frame: Path | None = None, last_frame: Path | None = None,
 ) -> list[str]:
     helpers = cli_help(executable)
+    if "--checkpoint" not in helpers:
+        raise TelaError(
+            "这个 tela 版本太老（render 没有 --checkpoint）。插件需要 0.5.x："
+            "用「dsai H3 Tela Runtime」节点选 install_or_update 更新引擎，"
+            "或删掉插件目录下的 .runtime 让它重新装。")
     has_guide = "--guide" in helpers
 
     args = [
@@ -253,7 +289,6 @@ def build_command(
         "-o", str(output),
     ]
     if lora:
-        args.extend(["--lora", "none"])
         for path, strength, kind in lora:
             args.extend(["--lora", f"{path}:{strength:g}:{kind}"])
     else:
@@ -276,22 +311,38 @@ def _tail(text: str, limit: int = 1600) -> str:
     return text[-limit:] if len(text) > limit else text
 
 
+def raise_if_interrupted() -> None:
+    """ComfyUI 点取消时，让正在跑的 tela 也停下来（不然它会继续吃显卡和内存）。"""
+    try:
+        import comfy.model_management as model_management
+    except Exception:
+        return
+    model_management.throw_exception_if_processing_interrupted()
+
+
 def run_tela(args: list[str], log_path: Path, progress=None, env: dict | None = None) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.time()
     child_env = {**os.environ, **env} if env else None
     with log_path.open("wb") as sink:
-        process = subprocess.Popen(
-            args, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
-            creationflags=CREATE_NO_WINDOW, env=child_env,
-        )
+        try:
+            process = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW, env=child_env,
+            )
+        except OSError as error:
+            raise TelaError(f"启动 tela 失败：{error}（路径：{args[0]}）") from error
         try:
             while process.poll() is None:
                 time.sleep(0.5)
                 if progress:
                     progress()
-        except KeyboardInterrupt:
+        except BaseException:                   # 取消 / 异常都要先把子进程收掉
             process.kill()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
             raise
     text = log_path.read_text(encoding="utf-8", errors="replace")
     if process.returncode != 0:
@@ -318,19 +369,33 @@ def read_mp4(path: Path):
     except ValueError as error:
         raise TelaError(f"读不出成片尺寸：{path}（{probe.stderr[:200]}）") from error
 
-    raw = subprocess.run(
-        [_ffmpeg(), "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-        capture_output=True, timeout=600, creationflags=CREATE_NO_WINDOW,
-    )
-    if raw.returncode != 0:
-        raise TelaError(f"抽帧失败：{raw.stderr.decode('utf-8', 'replace')[:400]}")
     frame_bytes = width * height * 3
-    count = len(raw.stdout) // frame_bytes
-    if count == 0:
+    frames = []
+    error_log = tempfile.TemporaryFile()
+    # 逐帧读，别把整段原始像素一次性读进内存（124 帧 1080p 会到几个 GB）
+    process = subprocess.Popen(
+        [_ffmpeg(), "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE, stderr=error_log, creationflags=CREATE_NO_WINDOW,
+    )
+    try:
+        while True:
+            chunk = process.stdout.read(frame_bytes)
+            if not chunk or len(chunk) < frame_bytes:
+                break
+            frames.append(np.frombuffer(chunk, dtype=np.uint8)
+                          .reshape(height, width, 3).astype(np.float32) / 255.0)
+        process.wait(timeout=600)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        error_log.seek(0)
+        detail = error_log.read().decode("utf-8", "replace")[:400]
+        error_log.close()
+    if process.returncode != 0:
+        raise TelaError(f"抽帧失败：{detail}")
+    if not frames:
         raise TelaError("成片里没有帧。")
-    frames = np.frombuffer(raw.stdout[:count * frame_bytes], dtype=np.uint8)
-    frames = frames.reshape(count, height, width, 3).astype(np.float32) / 255.0
-    frames = np.ascontiguousarray(frames)
+    frames = np.stack(frames)
 
     audio = subprocess.run(
         [_ffmpeg(), "-v", "error", "-i", str(path), "-vn", "-ac", "2", "-ar", "44100",
@@ -345,7 +410,7 @@ def read_mp4(path: Path):
             wav = wav[: (wav.size // 2) * 2].reshape(-1, 2).T
             wave = wav
     if wave is None:
-        wave = np.zeros((2, int(44100 * count / H3_FPS)), dtype=np.float32)
+        wave = np.zeros((2, int(44100 * len(frames) / H3_FPS)), dtype=np.float32)
 
     import torch
     return torch.from_numpy(frames), {"waveform": torch.from_numpy(wave).unsqueeze(0), "sample_rate": 44100}

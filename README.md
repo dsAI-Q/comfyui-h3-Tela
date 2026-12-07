@@ -25,8 +25,8 @@ python install.py
 
 | 节点 | 用途 |
 | --- | --- |
-| **dsai H3 Tela Runtime 🐒** | 看引擎装没装、是哪一版；`install_or_update` 可以强制换成最新版 |
-| **dsai H3 Tela Sampler 🐒** | 一个节点覆盖 T2VA 文生视频 / FL2VA 首尾帧 / Ref2VA 多模态参考 |
+| **dsai H3 Tela 引擎检测 🐒** | 看引擎装没装、是哪一版；「操作」选「安装或更新」可以强制换成最新版 |
+| **dsai H3 Tela 采样器 🐒** | 一个节点覆盖 文生视频（T2VA）/ 首尾帧（FL2VA）/ 多模态参考（Ref2VA），参数全部中文 |
 
 采样节点输出 `images`（24 fps 的 IMAGE 批次）、`audio`（AUDIO）和 `mp4`（成片路径）。接 ComfyUI 自带的 **Create Video**（24 fps）→ **SaveVideo** 就能存片。
 
@@ -49,8 +49,8 @@ python install.py
 
 | 参数 | 默认 | 含义 |
 | --- | --- | --- |
-| `vram_budget` | `auto` | 空闲显存 − 2 GB，取能装下的最高档：6 / 8 / 12 / 16 / 24 GB。填死值就按死值跑。 |
-| `ram_limit_mb` | `0` | 0 = 自动：可用内存 − 预留（总内存的 15%，夹在 4~8 GB）。填数字就按数字封顶。 |
+| `显存预算` | `自动（按空闲显存算）` | 空闲显存 − 2 GB，取能装下的最高档：6 / 8 / 12 / 16 / 24 GB。填死值就按死值跑。 |
+| `内存上限MB` | `0` | 0 = 自动：可用内存 − 预留（总内存的 15%，夹在 4~8 GB）。填数字就按数字封顶。 |
 
 跑之前会做三件事：
 
@@ -66,7 +66,7 @@ python install.py
 | `H3_HOST_RAM_MB` = 20 GB（插件默认就是这样） | 可用内存最低 **31 GB**，26 秒出片，速度基本不变 |
 | `--vram-budget 12gb` | DiT 只常驻 22/50 块、23 块流式，不再把 16 GB 显存吃满 |
 
-机器小或者是边跑边干别的，直接把 `ram_limit_mb` 填小（比如 `12288`）、`vram_budget` 选 `8gb`。
+机器小或者是边跑边干别的，直接把 `内存上限MB` 填小（比如 `12288`）、`显存预算` 选 `8GB`。
 
 ## 示例 workflow
 
@@ -75,16 +75,16 @@ python install.py
 导入方法：打开 ComfyUI 页面，把 JSON 拖进画布，或菜单 Workflow → Open 选它。导入后：
 
 1. 「参考图」节点换成你自己的图（会当成 `<Picture 1>`）
-2. 采样节点里确认四个下拉：checkpoint 选 H3 ref2va、text_encoder 选 qwen3vl 32b int8、
-   video_vae 选 **int8_convrot**（0.5.x 的 ABI 4 要 INT8）、audio_vae 选 fp32
-3. 提示词里用 `<Picture 1>` 指代参考图；想更长就调 `seconds`
-4. 直接运行，显存/内存按 auto 走
+2. 采样器里确认四个下拉：模型=H3 ref2va、文本编码器=qwen3vl 32b int8、
+   视频VAE=**int8_convrot**（0.5.x 的 ABI 4 要 INT8）、音频VAE=fp32
+3. 提示词里用 `<Picture 1>` 指代参考图；想更长就调「时长秒」
+4. 直接运行，显存/内存预算按「自动」走
 
 ## 三个模式怎么用
 
-- **T2VA 文生视频**：只写提示词。不要接参考图/首尾帧。
-- **FL2VA 首尾帧**：接 `first_frame`，可选 `last_frame`。
-- **Ref2VA 多模态参考**：最多 3 张 `picture_*`、一个 `guide_video_path`、一个 `reference_audio_path`；提示词里用 `<Picture 1>`、`<Video 1>`、`<Audio 1>` 指代。
+- **文生视频（T2VA）**：只写提示词。不要接参考图/首尾帧。
+- **首尾帧（FL2VA）**：接「首帧」，可选「尾帧」。
+- **多模态参考（Ref2VA）**：最多 3 张「参考图1~3」、一个「参考视频路径」、一个「参考音频路径」；提示词里用 `<Picture 1>`、`<Video 1>`、`<Audio 1>` 指代。
 
 尺寸会按 32 自动对齐，时长按 tela 的 17k+5 帧自动对齐，日志里会写「实际多少帧 / 多少秒」。
 

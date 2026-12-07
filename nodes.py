@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -16,14 +17,34 @@ TEMP_PREFIX = "dsai_h3_tela_"
 
 
 def _temp_root() -> Path:
+    """临时目录优先用 ComfyUI temp，但要求路径全 ASCII：
+    tela 历史上读不了非 ASCII 路径，中文用户名/中文 ComfyUI 目录会在这里炸。"""
+    candidates = []
     try:
         import folder_paths
-        root = Path(folder_paths.get_temp_directory())
+        candidates.append(Path(folder_paths.get_temp_directory()))
     except Exception:
-        root = Path(tempfile.gettempdir())
-    root = root / TEMP_PREFIX.strip("_")
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+        pass
+    candidates.append(Path(tempfile.gettempdir()))
+    for base in candidates:
+        try:
+            root = base / TEMP_PREFIX.strip("_")
+            root.mkdir(parents=True, exist_ok=True)
+            if str(root).isascii():
+                return root
+        except OSError:
+            continue
+    return Path(tempfile.mkdtemp(prefix=TEMP_PREFIX))
+
+
+def _ascii_safe(path: Path, work: Path, label: str) -> Path:
+    """参考视频/音频路径含中文时复制成 ASCII 临时文件，原文件不动。"""
+    if path is None or str(path).isascii():
+        return path
+    target = work / ("input_" + re.sub(r"[^0-9A-Za-z._-]", "_", path.name))
+    shutil.copy2(path, target)
+    log(f"{label}路径含非 ASCII 字符，已复制成临时文件：{target.name}")
+    return target
 
 
 def _output_root() -> Path:
@@ -179,9 +200,14 @@ class DsaiH3TelaSampler:
             for label, path in (("参考视频", guide), ("参考音频", ref_audio)):
                 if path is not None and not path.is_file():
                     raise backend.TelaError(f"{label}不存在：{path}")
+            guide = _ascii_safe(guide, work, "参考视频")
+            ref_audio = _ascii_safe(ref_audio, work, "参考音频")
 
-            if short == "T2VA" and (pictures or guide or ref_audio or first or last):
-                raise backend.TelaError("T2VA 不需要参考图/首尾帧；要带参考请把模式改成 FL2VA 或 Ref2VA。")
+            # 组合错了先在这里说清楚，别等 tela 报一句难懂的 inputs: ...
+            backend.validate_mode_inputs(short, pictures=pictures, guide=guide, ref_audio=ref_audio,
+                                         first_frame=first, last_frame=last)
+            if short == "Ref2VA" and not (pictures or guide or ref_audio):
+                log("Ref2VA 没接任何参考 → 按文生视频（T2VA）跑")
 
             # 先看这台机器还有多少显存/内存，按预算跑，别把电脑拖死
             backend.free_comfy_memory()
@@ -192,9 +218,10 @@ class DsaiH3TelaSampler:
             if guide is not None:
                 guide_frames = backend.video_frames(guide)
                 if guide_frames > 0 and frames > guide_frames:
-                    fixed = backend.align_frames(guide_frames - (guide_frames - 5) % 17)
+                    fixed = backend.frames_at_most(guide_frames)
                     if fixed <= 0:
-                        raise backend.TelaError(f"参考视频只有 {guide_frames} 帧，太短（tela 最少 22 帧）。")
+                        raise backend.TelaError(
+                            f"参考视频只有 {guide_frames} 帧，太短（tela 最少 22 帧 / 约 0.92 秒）。")
                     log(f"参考视频只有 {guide_frames} 帧 → 时长自动改成 {fixed} 帧"
                         f"（{backend.seconds_for_frames(fixed):.2f} 秒）")
                     frames = fixed
@@ -224,6 +251,7 @@ class DsaiH3TelaSampler:
             state = {"pct": 0}
 
             def tick():
+                backend.raise_if_interrupted()      # 用户点取消就抛异常，run_tela 会杀掉 tela
                 if progress is None or state["pct"] >= 99:
                     return
                 state["pct"] += 1
@@ -233,11 +261,16 @@ class DsaiH3TelaSampler:
 
             images, audio = backend.read_mp4(output)
             stamp = time.strftime("%Y%m%d-%H%M%S")
-            saved = _output_root() / f"h3_tela_{stamp}.mp4"
+            out_root = _output_root()
+            saved = out_root / f"h3_tela_{stamp}.mp4"
+            index = 2
+            while saved.exists():                     # 同一秒跑两次也不要覆盖
+                saved = out_root / f"h3_tela_{stamp}_{index}.mp4"
+                index += 1
             try:
-                shutil.copyfile(output, saved)
-            except OSError:
-                saved = output
+                shutil.move(str(output), str(saved))
+            except OSError as error:
+                raise backend.TelaError(f"成片写不进输出目录 {out_root}：{error}") from error
             log(f"成片：{saved}")
             return (images, audio, str(saved))
         finally:

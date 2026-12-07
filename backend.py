@@ -61,7 +61,7 @@ def _ffmpeg() -> str:
         found = shutil.which(name)
         if found:
             return found
-    raise TelaError("没有找到 ffmpeg：请把 ffmpeg 放进 ComfyUI 的 PATH，node 也要用它读回视频。")
+    raise TelaError("ffmpeg not found: put ffmpeg on ComfyUI PATH (the node uses it to read the video back).")
 
 
 def _ffprobe() -> str:
@@ -69,7 +69,7 @@ def _ffprobe() -> str:
         found = shutil.which(name)
         if found:
             return found
-    raise TelaError("没有找到 ffprobe：请把 ffprobe 放进 ComfyUI 的 PATH。")
+    raise TelaError("ffprobe not found: put ffprobe on ComfyUI PATH.")
 
 
 def video_frames(path: Path) -> int:
@@ -198,6 +198,17 @@ def describe_plan(plan: dict) -> str:
             f"（可用 {plan['ram_avail_mb'] / 1024:.1f} / {plan['ram_total_mb'] / 1024:.1f} GB）")
 
 
+def validate_checkpoint_for_video(checkpoint: Path, mode: str) -> None:
+    """image checkpoint 只能出静图（tela: image-only checkpoint has no audio stream），
+    拿来跑视频会在加载完权重后才失败，白等几十秒。挡在本地。"""
+    name = checkpoint.name.lower()
+    if "image" in name and "video" not in name:
+        raise TelaError(
+            f"This checkpoint is image-only ({checkpoint.name}) and cannot render video. "
+            "Pick a ref2va/fl2va model in the 模型 dropdown, e.g. "
+            "minimax_h3_ref2va_pruned_int8_convrot.safetensors.")
+
+
 # ------------------------------------------------------------- weights
 
 def list_models(folder: str, patterns: tuple[str, ...] = ()) -> list[str]:
@@ -222,15 +233,15 @@ def resolve_weight(folder: str, chosen: str, override: str) -> Path:
     if override and override.strip():
         path = Path(override.strip().strip('"'))
         if not path.is_file():
-            raise TelaError(f"权重文件不存在：{path}")
+            raise TelaError(f"Weight file not found: {path}")
         return path
     if not chosen:
-        raise TelaError(f"没有选模型（{folder}）；也可以直接填绝对路径。")
+        raise TelaError(f"No model selected ({folder}); you can also set the corresponding *_path input.")
     try:
         import folder_paths
         return Path(folder_paths.get_full_path(folder, chosen))
     except Exception as error:
-        raise TelaError(f"找不到模型 {chosen}（{folder}）：{error}")
+        raise TelaError(f"Model {chosen} not found in {folder}: {error}")
 
 
 # ------------------------------------------------------------- mode rules
@@ -241,20 +252,19 @@ def validate_mode_inputs(mode: str, *, pictures=(), guide=None, ref_audio=None,
     pictures = list(pictures)
     if mode == "T2VA":
         if pictures or guide or ref_audio or first_frame or last_frame:
-            raise TelaError("T2VA 是纯文生视频：参考图 / 参考视频 / 参考音频 / 首尾帧都不能接。")
+            raise TelaError("T2VA takes text only: disconnect reference images/video/audio and first/last frame.")
         return
     if mode == "FL2VA":
         if not first_frame:
-            raise TelaError("FL2VA 要接一张 first_frame（首帧）；只想要尾帧做不到，tela 的首帧是必填。")
+            raise TelaError("FL2VA needs a first frame (首帧). A last frame alone is not supported by tela.")
         if pictures or guide or ref_audio:
-            raise TelaError("FL2VA 只能接首尾帧，不能同时接参考图 / 参考视频 / 参考音频；"
-                            "要用参考请切到 Ref2VA。")
+            raise TelaError("FL2VA accepts only first/last frames. Use Ref2VA for reference images/video/audio.")
         return
     if mode == "Ref2VA":
         if first_frame or last_frame:
-            raise TelaError("Ref2VA 不能接首尾帧（tela 会拒绝）；首尾帧请切到 FL2VA。")
+            raise TelaError("Ref2VA does not accept first/last frames; switch to FL2VA for keyframes.")
         if ref_audio and not (pictures or guide):
-            raise TelaError("参考音频要配一张参考图或一段参考视频，单独放音频 tela 不认。")
+            raise TelaError("Reference audio needs a reference image or guide video.")
 
 
 
@@ -269,9 +279,8 @@ def build_command(
     helpers = cli_help(executable)
     if "--checkpoint" not in helpers:
         raise TelaError(
-            "这个 tela 版本太老（render 没有 --checkpoint）。插件需要 0.5.x："
-            "用「dsai H3 Tela Runtime」节点选 install_or_update 更新引擎，"
-            "或删掉插件目录下的 .runtime 让它重新装。")
+            "This tela is too old (render has no --checkpoint). The plugin needs 0.5.x: "
+            "run the 引擎检测 node with 操作=安装或更新, or delete the plugin .runtime folder.")
     has_guide = "--guide" in helpers
 
     args = [
@@ -331,7 +340,7 @@ def run_tela(args: list[str], log_path: Path, progress=None, env: dict | None = 
                 creationflags=CREATE_NO_WINDOW, env=child_env,
             )
         except OSError as error:
-            raise TelaError(f"启动 tela 失败：{error}（路径：{args[0]}）") from error
+            raise TelaError(f"Could not start tela: {error} (path: {args[0]})") from error
         try:
             while process.poll() is None:
                 time.sleep(0.5)
@@ -346,7 +355,7 @@ def run_tela(args: list[str], log_path: Path, progress=None, env: dict | None = 
             raise
     text = log_path.read_text(encoding="utf-8", errors="replace")
     if process.returncode != 0:
-        raise TelaError(f"tela 退出码 {process.returncode}：\n{_tail(text)}")
+        raise TelaError(f"tela exited with code {process.returncode}:\n{_tail(text)}")
     log(f"tela 完成，用时 {time.time() - started:.1f} 秒；日志：{log_path}")
     for line in text.splitlines():
         if line.startswith(("[tela:perf]", "dit_load ", "decode ")):
@@ -367,7 +376,7 @@ def read_mp4(path: Path):
     try:
         width, height = (int(v) for v in (probe.stdout or "").strip().split("x")[:2])
     except ValueError as error:
-        raise TelaError(f"读不出成片尺寸：{path}（{probe.stderr[:200]}）") from error
+        raise TelaError(f"Could not read output size: {path} ({probe.stderr[:200]})") from error
 
     frame_bytes = width * height * 3
     frames = []
@@ -392,9 +401,9 @@ def read_mp4(path: Path):
         detail = error_log.read().decode("utf-8", "replace")[:400]
         error_log.close()
     if process.returncode != 0:
-        raise TelaError(f"抽帧失败：{detail}")
+        raise TelaError(f"Frame extraction failed: {detail}")
     if not frames:
-        raise TelaError("成片里没有帧。")
+        raise TelaError("The rendered file has no frames.")
     frames = np.stack(frames)
 
     audio = subprocess.run(

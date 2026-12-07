@@ -36,7 +36,7 @@ python install.py
 
 | 目录 | 文件 |
 | --- | --- |
-| `diffusion_models` | 一个 H3 视频 checkpoint（Ref2VA / FL2VA / image 任选其一） |
+| `diffusion_models` | 一个 H3 **视频** checkpoint（ref2va / fl2va）。`*_image_*` 是出静图的，节点会把它从下拉里过滤掉 |
 | `text_encoders` | `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` |
 | `vae` | `minimax_h3_video_vae_int8_convrot.safetensors`（**推荐，0.5.x 的解码器要 INT8**）、`minimax_h3_video_vae_fp16.safetensors`、`minimax_h3_audio_vae_fp32.safetensors` |
 | `loras` | 可选的 H3 加速 LoRA（如 Pika、TaoMate） |
@@ -113,6 +113,7 @@ python install.py
 | 引擎装上但报 CUDA 错误 | 更新 NVIDIA 驱动；用 **dsai H3 Tela Runtime** 节点看版本 |
 | 报 `ffmpeg not found` | ComfyUI 的 PATH 里要有 `ffmpeg` 和 `ffprobe` |
 | 报 `remake guide has N frames, M needed` | 参考视频太短，把 `seconds` 调小（插件已自动收敛，老版本还会遇到） |
+| 报 `image-only checkpoint has no audio stream` | 选成 image 模型了，换成 ref2va / fl2va 的视频模型 |
 
 ## 致谢
 

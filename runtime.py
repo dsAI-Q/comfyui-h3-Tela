@@ -1,0 +1,341 @@
+"""Tela engine runtime: locate it, and if it is missing, install it automatically.
+
+Order of resolution (same as the rest of the DSAI tools):
+  1. TELA_EXECUTABLE environment variable
+  2. .runtime/active.json written by a previous automatic install
+  3. any complete .runtime/tela-*/bin/tela(.exe)
+  4. tela(.exe) on PATH
+  5. install the newest official release into .runtime/ and use it
+
+Nothing here needs ComfyUI: install.py and the startup hook can use it alone.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+PLUGIN_DIR = Path(__file__).resolve().parent
+RUNTIME_DIR = PLUGIN_DIR / ".runtime"
+ACTIVE_FILE = RUNTIME_DIR / "active.json"
+LOG_PREFIX = "[dsai-h3-Tela]"
+
+DOWNLOAD_CHUNK = 4 * 1024 * 1024
+PROGRESS_STEP = 32 * 1024 * 1024
+VERSION_RE = re.compile(r"sfumato tela (\S+) \(abi v(\d+)\)")
+
+
+def log(message: str) -> None:
+    print(f"{LOG_PREFIX} {message}", flush=True)
+
+
+def _warn(message: str) -> None:
+    print(f"{LOG_PREFIX} {message}", file=sys.stderr, flush=True)
+
+
+def exe_name() -> str:
+    return "tela.exe" if sys.platform == "win32" else "tela"
+
+
+def archive_name() -> str | None:
+    if sys.platform == "win32" and platform.machine().lower() in {"amd64", "x86_64"}:
+        return "tela-windows-x86_64.zip"
+    if sys.platform.startswith("linux") and platform.machine().lower() in {"amd64", "x86_64"}:
+        return "tela-linux-x86_64.tar.gz"
+    return None
+
+
+def latest_url(name: str) -> str:
+    return f"https://github.com/sfumato-ai/tela/releases/latest/download/{name}"
+
+
+def _no_window() -> int:
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return 0
+
+
+def read_identity(executable: Path, timeout: int = 15) -> tuple[str, int] | None:
+    """Run `tela --version` and return (version, abi), or None."""
+    try:
+        result = subprocess.run(
+            [str(executable), "--version"],
+            capture_output=True, encoding="utf-8", errors="replace",
+            timeout=timeout, creationflags=_no_window(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = VERSION_RE.search(result.stdout or "")
+    if result.returncode != 0 or not match:
+        return None
+    return match.group(1), int(match.group(2))
+
+
+def cli_help(executable: Path, timeout: int = 15) -> str:
+    try:
+        result = subprocess.run(
+            [str(executable), "render", "--help"],
+            capture_output=True, encoding="utf-8", errors="replace",
+            timeout=timeout, creationflags=_no_window(),
+        )
+        return (result.stdout or "") + (result.stderr or "")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _active_entry() -> Path | None:
+    try:
+        data = json.loads(ACTIVE_FILE.read_text(encoding="utf-8"))
+        exe = Path(data["exe"])
+        # 插件目录被整体拷贝/改名后，active.json 里的绝对路径可能指向别处，不能沿用
+        try:
+            exe.resolve().relative_to(RUNTIME_DIR.resolve())
+        except ValueError:
+            return None
+        if exe.is_file() and read_identity(exe) is not None:
+            return exe
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _scan_runtime_dirs() -> Path | None:
+    if not RUNTIME_DIR.is_dir():
+        return None
+    candidates = sorted(
+        (p for p in RUNTIME_DIR.glob("tela-*/bin/" + exe_name()) if p.is_file()),
+        key=lambda p: p.stat().st_mtime, reverse=True,
+    )
+    for exe in candidates:
+        if read_identity(exe) is not None:
+            return exe
+    return None
+
+
+def _on_path() -> Path | None:
+    found = shutil.which(exe_name())
+    return Path(found).resolve() if found else None
+
+
+def find_executable() -> Path | None:
+    configured = os.environ.get("TELA_EXECUTABLE")
+    if configured:
+        exe = Path(configured).expanduser()
+        if exe.is_file() and read_identity(exe) is not None:
+            return exe
+        _warn(f"TELA_EXECUTABLE 指向的文件不可用：{exe}")
+    return _active_entry() or _scan_runtime_dirs() or _on_path()
+
+
+def runtime_info() -> dict:
+    exe = find_executable()
+    if exe is None:
+        return {"ok": False, "exe": "", "version": "", "abi": 0,
+                "message": "未安装（首次运行会自动下载）"}
+    identity = read_identity(exe)
+    version, abi = identity if identity else ("", 0)
+    return {"ok": identity is not None, "exe": str(exe), "version": version, "abi": abi,
+            "message": f"sfumato tela {version} (abi v{abi})"}
+
+
+# ---------------------------------------------------------------- download
+
+def _windows_proxy() -> str | None:
+    """Windows 的「系统代理」不在 Python 默认路径里，Clash 之类默认就是它。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+        server, _ = winreg.QueryValueEx(key, "ProxyServer")
+        if enabled and server:
+            server = server.split(";")[0]
+            if "=" in server:                     # http=127.0.0.1:7890;https=...
+                server = server.split("=", 1)[1]
+            if not server.lower().startswith("http"):
+                server = "http://" + server
+            return server
+    except OSError:
+        pass
+    return None
+
+
+def _open(url: str, offset: int = 0):
+    request = urllib.request.Request(url, headers={"User-Agent": "dsai-h3-Tela"})
+    if offset:
+        request.add_header("Range", f"bytes={offset}-")
+    proxy = _windows_proxy()
+    if proxy:
+        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        return urllib.request.build_opener(handler).open(request, timeout=60)
+    return urllib.request.urlopen(request, timeout=60)
+
+
+def download(url: str, target: Path, progress=None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    offset = target.stat().st_size if target.is_file() else 0
+    if offset:
+        log(f"续传 {target.name}（已有 {offset // (1024 * 1024)} MB）")
+    try:
+        response = _open(url, offset)
+    except urllib.error.HTTPError as error:
+        if error.code == 416:                     # 已经下完
+            return
+        raise
+    mode = "ab" if offset and response.status == 206 else "wb"
+    if mode == "wb":
+        offset = 0
+    total = int(response.headers.get("Content-Length") or 0) + offset
+    received = offset
+    next_report = (offset // PROGRESS_STEP + 1) * PROGRESS_STEP
+    with target.open(mode) as handle:
+        while True:
+            chunk = response.read(DOWNLOAD_CHUNK)
+            if not chunk:
+                break
+            handle.write(chunk)
+            received += len(chunk)
+            if progress:
+                progress(received, total)
+            if received >= next_report:
+                pct = f" {received * 100 // total}%" if total else ""
+                log(f"下载中 {received // (1024 * 1024)} MB{pct}")
+                next_report += PROGRESS_STEP
+
+
+def verify_archive(archive: Path) -> None:
+    if archive.suffix == ".zip":
+        if not zipfile.is_zipfile(archive):
+            raise RuntimeError(f"下载的包不是有效 zip：{archive}")
+    else:
+        if not tarfile.is_tarfile(archive):
+            raise RuntimeError(f"下载的包不是有效 tar.gz：{archive}")
+
+
+def extract(archive: Path, destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as package:
+            for member in package.infolist():
+                name = member.filename
+                if name.startswith("/") or ".." in Path(name).parts or "\\" in name or ":" in name:
+                    raise RuntimeError(f"压缩包里有可疑路径：{name}")
+            package.extractall(destination)
+        return
+    with tarfile.open(archive, "r:gz") as package:
+        for member in package.getmembers():
+            if member.name.startswith("/") or ".." in Path(member.name).parts:
+                raise RuntimeError(f"压缩包里有可疑路径：{member.name}")
+        package.extractall(destination)
+
+
+def _runtime_dir_for(version: str) -> Path:
+    safe = re.sub(r"[^0-9A-Za-z._-]", "_", version)
+    return RUNTIME_DIR / f"tela-{safe}"
+
+
+def activate(executable: Path, version: str, abi: int) -> None:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {"exe": str(executable), "version": version, "abi": abi,
+               "installed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    temporary = ACTIVE_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(ACTIVE_FILE)
+
+
+_install_lock = threading.Lock()
+
+
+def ensure_runtime(force_update: bool = False, progress=None) -> Path:
+    """Return a usable tela executable, downloading the official build if needed."""
+    with _install_lock:
+        if not force_update:
+            existing = find_executable()
+            if existing is not None:
+                return existing
+        name = archive_name()
+        if not name:
+            raise RuntimeError("自动安装只支持 Windows x64 / Linux x86_64；请手动设置 TELA_EXECUTABLE。")
+
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        downloads = RUNTIME_DIR / "downloads"
+        downloads.mkdir(parents=True, exist_ok=True)
+        archive = downloads / name
+
+        # 用户按 README 手动放包：插件根目录或 .runtime 下同名包直接用
+        for manual in (PLUGIN_DIR / name, RUNTIME_DIR / name):
+            if manual.is_file() and not archive.is_file():
+                archive = manual
+                log(f"用现成的压缩包：{archive}")
+                break
+
+        if not archive.is_file() or archive.stat().st_size == 0:
+            url = latest_url(name)
+            log(f"没有找到 tela 引擎，自动下载官方最新版：{url}")
+            download(url, archive, progress)
+        verify_archive(archive)
+
+        staging = RUNTIME_DIR / f"staging-{os.getpid()}"
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        log("解压 tela 引擎…")
+        extract(archive, staging)
+        exe = staging / "bin" / exe_name()
+        identity = read_identity(exe)
+        if identity is None:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise RuntimeError(
+                "解压后 tela 无法运行（可能是显卡驱动/CUDA 运行库缺失）。\n"
+                f"可以手动把官方 {name} 放到 {PLUGIN_DIR} 再重启 ComfyUI。")
+        version, abi = identity
+        destination = _runtime_dir_for(version)
+        if destination.exists():
+            shutil.rmtree(destination, ignore_errors=True)
+        try:
+            staging.rename(destination)
+        except OSError:                            # Windows 上 DLL 可能短暂被占用
+            for delay in (0.2, 0.5, 1.0, 2.0):
+                time.sleep(delay)
+                try:
+                    staging.rename(destination)
+                    break
+                except OSError:
+                    continue
+            else:
+                raise
+        exe = destination / "bin" / exe_name()
+        activate(exe, version, abi)
+        try:
+            archive.unlink()                       # 装好就删包，省 595 MB
+        except OSError:
+            pass
+        log(f"tela {version} (abi v{abi}) 装好了：{exe}")
+        return exe
+
+
+def ensure_runtime_async() -> None:
+    """启动 ComfyUI 时后台装，不让用户卡在加载界面。"""
+    if find_executable() is not None:
+        return
+
+    def worker():
+        try:
+            ensure_runtime()
+        except Exception as error:                 # 启动线程不能把 ComfyUI 带崩
+            _warn(f"后台安装 tela 失败：{error}。节点运行时会再试一次。")
+
+    threading.Thread(target=worker, name="dsai-h3-tela-install", daemon=True).start()

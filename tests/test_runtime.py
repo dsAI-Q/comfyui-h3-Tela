@@ -309,5 +309,92 @@ class WindowTests(unittest.TestCase):
             backend.validate_window(1.0, 22, 22)    # 重叠不能等于窗宽
 
 
+class NodeExecuteTests(unittest.TestCase):
+    """不碰显存，把 execute 整条路径跑一遍：重点盯「成片能不能存下来」这类收尾错误。"""
+
+    def setUp(self):
+        self.tmp = _scratch()
+        self.root = Path(self.tmp.name)
+        self.nodes = sys.modules["dsai_h3_tela.nodes"]
+        self.old = {}
+        self.calls = {}
+
+        def patch(target, name, value):
+            self.old[(target, name)] = getattr(target, name)
+            setattr(target, name, value)
+
+        def fake_run(args, log_path, progress=None, env=None):
+            self.calls["args"] = list(args)
+            output = Path(args[args.index("-o") + 1])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"stub-mp4")
+
+        def fake_temp_root():
+            path = self.root / "temp"
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+
+        patch(self.nodes, "_temp_root", fake_temp_root)
+        def fake_output_root():
+            path = self.root / "output"
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+
+        patch(self.nodes, "_output_root", fake_output_root)
+        patch(self.nodes, "ensure_runtime", lambda force_update=False: Path("tela.exe"))
+        patch(self.nodes, "read_identity", lambda exe, timeout=15: ("9.9.9", 4))
+        patch(self.nodes, "log", lambda *a, **k: None)
+        patch(self.nodes, "_comfy_progress", lambda: None)
+        patch(backend, "resolve_weight", lambda folder, chosen, override: Path(str(chosen)))
+        patch(backend, "free_comfy_memory", lambda: None)
+        patch(backend, "plan_memory", lambda vram, ram: {"vram": "12gb", "env": {}})
+        patch(backend, "describe_plan", lambda plan: "stub")
+        patch(backend, "cli_help", lambda exe, timeout=15: "render --checkpoint --guide")
+        patch(backend, "log", lambda *a, **k: None)
+        patch(backend, "run_tela", fake_run)
+        patch(backend, "read_mp4", lambda path: (
+            __import__("numpy").zeros((2, 4, 4, 3), dtype="float32"),
+            {"waveform": __import__("numpy").zeros((1, 2, 128), dtype="float32"),
+             "sample_rate": 44100}))
+
+    def tearDown(self):
+        for (target, name), value in self.old.items():
+            setattr(target, name, value)
+        shutil.rmtree(self.tmp.name, ignore_errors=True)
+
+    def _run(self, **kw):
+        args = dict(模式="文生视频（T2VA）", 提示词="a cat", 宽=832, 高=480, 时长秒=0.92,
+                    步数=5, 采样器="快速 lcm", CFG=1.0, 种子=1,
+                    显存预算="自动（按空闲显存算）", 内存上限MB=0, 声音="生成声音",
+                    模型="c.safetensors", 文本编码器="t.safetensors",
+                    视频VAE="v.safetensors", 音频VAE="a.safetensors")
+        args.update(kw)
+        return self.nodes.DsaiH3TelaSampler().execute(**args)
+
+    def test_mp4_is_saved_into_output_dir(self):
+        images, audio, mp4 = self._run()
+        path = Path(mp4)
+        self.assertTrue(path.is_file(), "成片必须真的落盘")
+        self.assertEqual(path.parent, self.root / "output")
+        self.assertTrue(path.name.startswith("h3_tela_"))
+        self.assertEqual(tuple(images.shape), (2, 4, 4, 3))
+        self.assertEqual(audio["sample_rate"], 44100)
+
+    def test_two_loras_reach_the_command(self):
+        self._run(LoRA1="a.safetensors", LoRA2="b.safetensors",
+                  LoRA2强度=0.6, LoRA1模式="分支 branch（推荐）")
+        argv = self.calls["args"]
+        specs = [a for i, a in enumerate(argv) if i and argv[i - 1] == "--lora"]
+        self.assertEqual(specs, ["a.safetensors:1:branch", "b.safetensors:0.6:branch"])
+
+    def test_input_types_keep_seed_last_and_four_lora_slots(self):
+        required = list(self.nodes.DsaiH3TelaSampler.INPUT_TYPES()["required"])
+        self.assertEqual(required[-1], "种子")
+        for index in (1, 2, 3, 4):
+            self.assertIn(f"LoRA{index}", required)
+            self.assertIn(f"LoRA{index}强度", required)
+            self.assertIn(f"LoRA{index}模式", required)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

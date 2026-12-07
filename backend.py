@@ -198,6 +198,19 @@ def describe_plan(plan: dict) -> str:
             f"（可用 {plan['ram_avail_mb'] / 1024:.1f} / {plan['ram_total_mb'] / 1024:.1f} GB）")
 
 
+def validate_window(cfg: float, window_frames: int, window_overlap: int) -> None:
+    """tela 的分窗（MultiDiffusion）有自己的限制，先在本地挡掉。"""
+    if window_frames <= 0:
+        return
+    if cfg > 1.0:
+        raise TelaError("Windowed rendering (窗口帧数 > 0) does not support CFG > 1.0; "
+                        "set 窗口帧数=0 or CFG=1.0.")
+    if window_overlap < 0:
+        raise TelaError("重叠帧数 must be >= 0.")
+    if window_overlap >= window_frames:
+        raise TelaError(f"重叠帧数 ({window_overlap}) must be smaller than 窗口帧数 ({window_frames}).")
+
+
 def validate_checkpoint_for_video(checkpoint: Path, mode: str) -> None:
     """image checkpoint 只能出静图（tela: image-only checkpoint has no audio stream），
     拿来跑视频会在加载完权重后才失败，白等几十秒。挡在本地。"""
@@ -275,6 +288,8 @@ def build_command(
     output: Path, lora: list[tuple[Path, float, str]] = (),
     pictures: list[Path] = (), guide: Path | None = None, ref_audio: Path | None = None,
     first_frame: Path | None = None, last_frame: Path | None = None,
+    window_frames: int = 0, window_overlap: int = 0,
+    window_blend: str = "auto", window_rope: str = "local",
 ) -> list[str]:
     helpers = cli_help(executable)
     if "--checkpoint" not in helpers:
@@ -313,6 +328,12 @@ def build_command(
         args.extend(["--first-frame", str(first_frame)])
     if last_frame is not None:
         args.extend(["--last-frame", str(last_frame)])
+    # 长视频分窗：窗口帧数 0 = 让 tela 自己决定（显存不够时才自动分窗）
+    if window_frames > 0:
+        args.extend(["--window-frames", str(window_frames),
+                     "--window-overlap", str(window_overlap),
+                     "--window-blend", window_blend,
+                     "--window-rope", window_rope])
     return args
 
 

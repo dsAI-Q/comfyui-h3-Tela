@@ -283,6 +283,37 @@ def validate_mode_inputs(mode: str, *, pictures=(), guides=(), ref_audios=(),
 
 
 
+# ------------------------------------------------------------- lora stack
+
+def merge_loras(entries) -> list[tuple[Path, float, str]]:
+    """同一个文件只挂一次；强度 0 当作没挂（省显存也省一次加载）。"""
+    merged: list[tuple[Path, float, str]] = []
+    for path, strength, kind in entries:
+        if float(strength) <= 0:
+            continue
+        path = Path(path)
+        if any(existing == path for existing, _, _ in merged):
+            continue
+        merged.append((path, float(strength), kind))
+    return merged
+
+
+def validate_loras(checkpoint: Path, loras) -> None:
+    """tela 的 :fold 只能融进 INT8/BF16 基底，:ref 要配 --ref-tokens codec。
+    这两种在本地先挡下来，说清楚该怎么办，别等 tela 报一句难懂的参数错。"""
+    name = Path(checkpoint).name.lower()
+    quantized = any(token in name for token in ("int4", "nvfp4", "w4a4"))
+    for path, _strength, kind in loras:
+        if kind == "fold" and quantized:
+            raise TelaError(
+                f"{Path(path).name}: fold cannot be applied to an already quantized checkpoint "
+                f"({Path(checkpoint).name}); pick branch, or switch to an INT8/BF16 base model.")
+        if kind == "ref":
+            raise TelaError(
+                f"{Path(path).name}: ref mode is for the CodecOPSD reference-row LoRA together with "
+                f"--ref-tokens codec, which this plugin does not enable; pick branch.")
+
+
 def build_command(
     *, executable: Path, prompt: str, mode: str, width: int, height: int, frames: int,
     steps: int, seed: int, sampler: str, cfg: float, audio: str, vram_budget: str,

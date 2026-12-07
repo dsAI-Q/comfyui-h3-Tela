@@ -68,6 +68,18 @@ python install.py
 
 机器小或者是边跑边干别的，直接把 `ram_limit_mb` 填小（比如 `12288`）、`vram_budget` 选 `8gb`。
 
+## 示例 workflow
+
+`example_workflows/dsai_h3_tela_ref2va.json`：一张参考图 → Ref2VA → Create Video(24fps) → Save Video。
+
+导入方法：打开 ComfyUI 页面，把 JSON 拖进画布，或菜单 Workflow → Open 选它。导入后：
+
+1. 「参考图」节点换成你自己的图（会当成 `<Picture 1>`）
+2. 采样节点里确认四个下拉：checkpoint 选 H3 ref2va、text_encoder 选 qwen3vl 32b int8、
+   video_vae 选 **int8_convrot**（0.5.x 的 ABI 4 要 INT8）、audio_vae 选 fp32
+3. 提示词里用 `<Picture 1>` 指代参考图；想更长就调 `seconds`
+4. 直接运行，显存/内存按 auto 走
+
 ## 三个模式怎么用
 
 - **T2VA 文生视频**：只写提示词。不要接参考图/首尾帧。

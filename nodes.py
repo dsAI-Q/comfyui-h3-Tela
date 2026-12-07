@@ -76,6 +76,17 @@ def _temp_root() -> Path:
     return Path(tempfile.mkdtemp(prefix=TEMP_PREFIX))
 
 
+def _output_root() -> Path:
+    """成片 mp4 存到 ComfyUI 的 output 目录（拿不到就退回临时目录）。"""
+    try:
+        import folder_paths
+        root = Path(folder_paths.get_output_directory())
+    except Exception:
+        root = _temp_root()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def _ascii_safe(path: Path, work: Path, label: str) -> Path:
     """参考视频/音频路径含中文时复制成 ASCII 临时文件，原文件不动。"""
     if path is None or str(path).isascii():

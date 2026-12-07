@@ -1,4 +1,4 @@
-# dsai-h3-Tela
+# ComfyUI-H3-Tela
 
 在 ComfyUI 里跑 **MiniMax-H3** 视频生成。引擎来自 [sfumato-ai/tela](https://github.com/sfumato-ai/tela)（C++20 + CUDA 自研推理），这个插件只做 ComfyUI 封装，**不包括引擎本身**。
 
@@ -9,13 +9,13 @@
 用 ComfyUI Manager 的「Install via Git URL」填：
 
 ```
-https://github.com/dsAI-Q/dsai-h3-Tela.git
+https://github.com/dsAI-Q/comfyui-h3-Tela.git
 ```
 
 Manager 会跑 `install.py`，这时引擎就开始下载了。也可以手动：
 
 ```
-cd ComfyUI/custom_nodes/dsai-h3-Tela
+cd ComfyUI/custom_nodes/comfyui-h3-Tela
 python install.py
 ```
 

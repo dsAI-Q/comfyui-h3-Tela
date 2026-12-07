@@ -259,24 +259,26 @@ def resolve_weight(folder: str, chosen: str, override: str) -> Path:
 
 # ------------------------------------------------------------- mode rules
 
-def validate_mode_inputs(mode: str, *, pictures=(), guide=None, ref_audio=None,
+def validate_mode_inputs(mode: str, *, pictures=(), guides=(), ref_audios=(),
                          first_frame=None, last_frame=None) -> None:
     """把 tela 会报得很难懂的组合，在本地先挡下来并说清楚。"""
     pictures = list(pictures)
+    guides = list(guides)
+    ref_audios = list(ref_audios)
     if mode == "T2VA":
-        if pictures or guide or ref_audio or first_frame or last_frame:
+        if pictures or guides or ref_audios or first_frame or last_frame:
             raise TelaError("T2VA takes text only: disconnect reference images/video/audio and first/last frame.")
         return
     if mode == "FL2VA":
         if not first_frame:
             raise TelaError("FL2VA needs a first frame (首帧). A last frame alone is not supported by tela.")
-        if pictures or guide or ref_audio:
+        if pictures or guides or ref_audios:
             raise TelaError("FL2VA accepts only first/last frames. Use Ref2VA for reference images/video/audio.")
         return
     if mode == "Ref2VA":
         if first_frame or last_frame:
             raise TelaError("Ref2VA does not accept first/last frames; switch to FL2VA for keyframes.")
-        if ref_audio and not (pictures or guide):
+        if ref_audios and not (pictures or guides):
             raise TelaError("Reference audio needs a reference image or guide video.")
 
 
@@ -286,7 +288,7 @@ def build_command(
     steps: int, seed: int, sampler: str, cfg: float, audio: str, vram_budget: str,
     checkpoint: Path, text_encoder: Path, video_vae: Path, audio_vae: Path,
     output: Path, lora: list[tuple[Path, float, str]] = (),
-    pictures: list[Path] = (), guide: Path | None = None, ref_audio: Path | None = None,
+    pictures: list[Path] = (), guides: list[Path] = (), ref_audios: list[Path] = (),
     first_frame: Path | None = None, last_frame: Path | None = None,
     window_frames: int = 0, window_overlap: int = 0,
     window_blend: str = "auto", window_rope: str = "local",
@@ -320,9 +322,13 @@ def build_command(
 
     for picture in pictures:
         args.extend(["--ref", str(picture)])
-    if guide is not None:
-        args.extend([("--guide" if has_guide else "--ref"), str(guide)])
-    if ref_audio is not None:
+    for index, guide in enumerate(guides):
+        # 只有一个视频且引擎支持 --guide 时按重制引导传，多个视频走 --ref
+        if index == 0 and len(guides) == 1 and has_guide:
+            args.extend(["--guide", str(guide)])
+        else:
+            args.extend(["--ref", str(guide)])
+    for ref_audio in ref_audios:
         args.extend(["--ref", str(ref_audio)])
     if first_frame is not None:
         args.extend(["--first-frame", str(first_frame)])

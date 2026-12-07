@@ -3,7 +3,7 @@
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 from .runtime import ensure_runtime_async, find_executable, log, runtime_info
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 # 前端小脚本：参考图1 连上后自动长出图2…
 WEB_DIRECTORY = "./js"

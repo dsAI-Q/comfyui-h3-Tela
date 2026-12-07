@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -139,3 +140,96 @@ class InstallTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class GuideFrameTests(unittest.TestCase):
+    def test_at_most(self):
+        self.assertEqual(backend.frames_at_most(21), 0)
+        self.assertEqual(backend.frames_at_most(22), 22)
+        self.assertEqual(backend.frames_at_most(30), 22)
+        self.assertEqual(backend.frames_at_most(73), 73)
+        self.assertEqual(backend.frames_at_most(80), 73)
+        self.assertEqual(backend.frames_at_most(124), 124)
+
+    def test_never_exceeds_source(self):
+        for source in range(0, 400):
+            got = backend.frames_at_most(source)
+            self.assertTrue(got == 0 or got <= source, f"{source} -> {got}")
+
+
+class ModeRuleTests(unittest.TestCase):
+    def test_t2va_rejects_inputs(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_mode_inputs("T2VA", pictures=[Path("a.png")])
+        backend.validate_mode_inputs("T2VA")
+
+    def test_fl2va_needs_first(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_mode_inputs("FL2VA")
+        backend.validate_mode_inputs("FL2VA", first_frame=Path("a.png"))
+
+    def test_fl2va_rejects_refs(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_mode_inputs("FL2VA", pictures=[Path("a.png")], first_frame=Path("f.png"))
+
+    def test_ref2va_rejects_keyframes(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_mode_inputs("Ref2VA", first_frame=Path("f.png"))
+
+    def test_ref2va_audio_needs_visual(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_mode_inputs("Ref2VA", ref_audio=Path("a.wav"))
+        backend.validate_mode_inputs("Ref2VA", ref_audio=Path("a.wav"), pictures=[Path("p.png")])
+        backend.validate_mode_inputs("Ref2VA")          # 空参考 = 文生视频，允许
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        self.old_help = backend.cli_help
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --guide"
+        self.old_log = backend.log
+        backend.log = lambda *a, **k: None
+
+    def tearDown(self):
+        backend.cli_help = self.old_help
+        backend.log = self.old_log
+
+    def _args(self, **kw):
+        base = dict(executable=Path("tela.exe"), prompt="p", mode="T2VA", width=832, height=480,
+                    frames=22, steps=5, seed=1, sampler="lcm", cfg=1.0, audio="generate",
+                    vram_budget="12gb", checkpoint=Path("c"), text_encoder=Path("t"),
+                    video_vae=Path("v"), audio_vae=Path("a"), output=Path("o.mp4"))
+        base.update(kw)
+        return backend.build_command(**base)
+
+    def test_lora_none_when_empty(self):
+        args = self._args()
+        self.assertEqual(args.count("--lora"), 1)
+        self.assertEqual(args[args.index("--lora") + 1], "none")
+
+    def test_lora_without_none_prefix(self):
+        args = self._args(lora=[(Path("x.safetensors"), 0.8, "branch")])
+        self.assertNotIn("none", [a for i, a in enumerate(args) if i and args[i - 1] == "--lora"])
+        self.assertIn("x.safetensors:0.8:branch", args)
+
+    def test_old_engine_rejected(self):
+        backend.cli_help = lambda exe, timeout=15: "render --prompt"
+        with self.assertRaises(backend.TelaError):
+            self._args()
+
+
+class ReadMp4Tests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "需要 ffmpeg")
+    def test_read_back(self):
+        work = _scratch()
+        try:
+            clip = Path(work.name) / "clip.mp4"
+            subprocess.run([shutil.which("ffmpeg"), "-y", "-v", "error", "-f", "lavfi",
+                            "-i", "testsrc=size=64x64:rate=24", "-frames:v", "6",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip)],
+                           check=True, creationflags=backend.CREATE_NO_WINDOW)
+            images, audio = backend.read_mp4(clip)
+            self.assertEqual(tuple(images.shape), (6, 64, 64, 3))
+            self.assertEqual(audio["sample_rate"], 44100)
+            self.assertEqual(tuple(audio["waveform"].shape)[0], 1)
+        finally:
+            shutil.rmtree(work.name, ignore_errors=True)

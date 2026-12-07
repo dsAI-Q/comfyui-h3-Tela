@@ -1,4 +1,4 @@
-"""ComfyUI nodes for the dsai-h3-Tela plugin."""
+"""ComfyUI nodes for the comfyui-h3-Tela plugin（界面参数全部中文）。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,35 @@ from .runtime import ensure_runtime, find_executable, log, read_identity, runtim
 
 CATEGORY = "dsai/H3 Tela"
 TEMP_PREFIX = "dsai_h3_tela_"
+
+# 界面显示中文，传给 tela 的仍是它认的英文值
+MODES = {
+    "文生视频（T2VA）": "T2VA",
+    "首尾帧（FL2VA）": "FL2VA",
+    "多模态参考（Ref2VA）": "Ref2VA",
+}
+SAMPLERS = {
+    "快速 lcm": "lcm",
+    "标准 euler": "euler",
+    "流式 piflow（pi-H3）": "piflow",
+}
+VRAM_BUDGETS = {
+    "自动（按空闲显存算）": "auto",
+    "8GB": "8gb",
+    "12GB": "12gb",
+    "16GB": "16gb",
+    "24GB": "24gb",
+}
+AUDIO_MODES = {
+    "生成声音": "generate",
+    "不要声音": "none",
+}
+LORA_MODES = {
+    "分支 branch（推荐）": "branch",
+    "融合 fold（INT8/BF16 基底）": "fold",
+    "参考 ref": "ref",
+}
+LORA_NONE = "不挂 LoRA"
 
 
 def _temp_root() -> Path:
@@ -47,14 +76,6 @@ def _ascii_safe(path: Path, work: Path, label: str) -> Path:
     return target
 
 
-def _output_root() -> Path:
-    try:
-        import folder_paths
-        return Path(folder_paths.get_output_directory())
-    except Exception:
-        return _temp_root()
-
-
 def _save_image(image, path: Path) -> Path:
     """tensor [H,W,C] or [1,H,W,C] -> PNG."""
     import numpy as np
@@ -86,21 +107,21 @@ class DsaiH3TelaRuntime:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "action": (["check", "install_or_update"],),
+                "操作": (["检查", "安装或更新"],),
             },
             "optional": {},
         }
 
     RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("status",)
+    RETURN_NAMES = ("状态",)
     FUNCTION = "execute"
     CATEGORY = CATEGORY
     OUTPUT_NODE = True
 
-    def execute(self, action="check"):
+    def execute(self, 操作="检查"):
         before = runtime_info()
-        if action == "install_or_update" or not before["ok"]:
-            executable = ensure_runtime(force_update=(action == "install_or_update"))
+        if 操作 == "安装或更新" or not before["ok"]:
+            executable = ensure_runtime(force_update=(操作 == "安装或更新"))
             after = runtime_info()
             log(f"运行时：{after['message']}　{after['exe']}")
             return (f"{after['message']}　{after['exe']}",)
@@ -109,13 +130,10 @@ class DsaiH3TelaRuntime:
 
 
 class DsaiH3TelaSampler:
-    """T2VA / FL2VA / Ref2VA 三合一：写提示词就能出带声音的视频。"""
+    """文生视频 / 首尾帧 / 多模态参考 三合一：写提示词就能出带声音的视频。"""
 
     @classmethod
     def INPUT_TYPES(cls):
-        modes = ["T2VA 文生视频", "FL2VA 首尾帧", "Ref2VA 多模态参考"]
-        samplers = ["euler", "lcm", "piflow"]
-        budgets = ["auto", "8gb", "12gb", "16gb", "24gb"]
         checkpoints = backend.list_models("diffusion_models", ("h3", "minimax"))
         text_encoders = backend.list_models("text_encoders", ("qwen3vl", "minimax"))
         video_vaes = backend.list_models("vae", ("video_vae",))
@@ -124,56 +142,57 @@ class DsaiH3TelaSampler:
         # tela 0.5.x（ABI 4）的解码器要 INT8 权重，把这类排前面，免得新人一上手就踩 dtype 报错
         video_vaes = sorted(video_vaes, key=lambda n: (0 if "int8" in n.lower() else 1, n))
         audio_vaes = backend.list_models("vae", ("audio_vae",))
-        loras = ["none"] + backend.list_models("loras", ("h3", "minimax", "pika", "taomate"))
-        optional = {
-            "first_frame": ("IMAGE",),
-            "last_frame": ("IMAGE",),
-            "picture_1": ("IMAGE",),
-            "picture_2": ("IMAGE",),
-            "picture_3": ("IMAGE",),
-            "guide_video_path": ("STRING", {"default": ""}),
-            "reference_audio_path": ("STRING", {"default": ""}),
-            "checkpoint_path": ("STRING", {"default": ""}),
-            "text_encoder_path": ("STRING", {"default": ""}),
-            "video_vae_path": ("STRING", {"default": ""}),
-            "audio_vae_path": ("STRING", {"default": ""}),
-        }
+        loras = [LORA_NONE] + backend.list_models("loras", ("h3", "minimax", "pika", "taomate"))
+
         return {
             "required": {
-                "mode": (modes,),
-                "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "width": ("INT", {"default": 832, "min": 64, "max": 4096, "step": 32}),
-                "height": ("INT", {"default": 480, "min": 64, "max": 4096, "step": 32}),
-                "seconds": ("FLOAT", {"default": 0.92, "min": 0.5, "max": 60.0, "step": 0.04}),
-                "steps": ("INT", {"default": 5, "min": 1, "max": 50}),
-                "sampler": (samplers,),
-                "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.1}),
-                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-                "vram_budget": (budgets,),
-                "ram_limit_mb": ("INT", {"default": 0, "min": 0, "max": 262144, "step": 1024}),
-                "audio_mode": (["generate", "none"],),
-                "checkpoint": (checkpoints or [""],),
-                "text_encoder": (text_encoders or [""],),
-                "video_vae": (video_vaes or [""],),
-                "audio_vae": (audio_vaes or [""],),
-                "lora": (loras,),
-                "lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "lora_mode": (["branch", "fold", "ref"],),
+                "模式": (list(MODES),),
+                "提示词": ("STRING", {"multiline": True, "default": ""}),
+                "宽": ("INT", {"default": 832, "min": 64, "max": 4096, "step": 32}),
+                "高": ("INT", {"default": 480, "min": 64, "max": 4096, "step": 32}),
+                "时长秒": ("FLOAT", {"default": 0.92, "min": 0.5, "max": 60.0, "step": 0.04}),
+                "步数": ("INT", {"default": 5, "min": 1, "max": 50}),
+                "采样器": (list(SAMPLERS),),
+                "CFG": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.1}),
+                "显存预算": (list(VRAM_BUDGETS),),
+                "内存上限MB": ("INT", {"default": 0, "min": 0, "max": 262144, "step": 1024}),
+                "声音": (list(AUDIO_MODES),),
+                "模型": (checkpoints or [""],),
+                "文本编码器": (text_encoders or [""],),
+                "视频VAE": (video_vaes or [""],),
+                "音频VAE": (audio_vaes or [""],),
+                "LoRA": (loras,),
+                "LoRA强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "LoRA模式": (list(LORA_MODES),),
+                # 种子放最后：有的前端会额外塞一个“生成后控制”值，放最后才能保证前面参数不错位
+                "种子": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
             },
-            "optional": optional,
+            "optional": {
+                "首帧": ("IMAGE",),
+                "尾帧": ("IMAGE",),
+                "参考图1": ("IMAGE",),
+                "参考图2": ("IMAGE",),
+                "参考图3": ("IMAGE",),
+                "参考视频路径": ("STRING", {"default": ""}),
+                "参考音频路径": ("STRING", {"default": ""}),
+                "模型路径": ("STRING", {"default": ""}),
+                "文本编码器路径": ("STRING", {"default": ""}),
+                "视频VAE路径": ("STRING", {"default": ""}),
+                "音频VAE路径": ("STRING", {"default": ""}),
+            },
         }
 
     RETURN_TYPES = ("IMAGE", "AUDIO", "STRING")
-    RETURN_NAMES = ("images", "audio", "mp4")
+    RETURN_NAMES = ("画面", "声音", "成片路径")
     FUNCTION = "execute"
     CATEGORY = CATEGORY
 
-    def execute(self, mode, prompt, width, height, seconds, steps, sampler, cfg, seed,
-                vram_budget, ram_limit_mb, audio_mode, checkpoint, text_encoder, video_vae, audio_vae, lora,
-                lora_strength, lora_mode, first_frame=None, last_frame=None,
-                picture_1=None, picture_2=None, picture_3=None,
-                guide_video_path="", reference_audio_path="", checkpoint_path="",
-                text_encoder_path="", video_vae_path="", audio_vae_path=""):
+    def execute(self, 模式, 提示词, 宽, 高, 时长秒, 步数, 采样器, CFG, 种子,
+                显存预算, 内存上限MB, 声音, 模型, 文本编码器, 视频VAE, 音频VAE,
+                LoRA, LoRA强度, LoRA模式,
+                首帧=None, 尾帧=None, 参考图1=None, 参考图2=None, 参考图3=None,
+                参考视频路径="", 参考音频路径="", 模型路径="",
+                文本编码器路径="", 视频VAE路径="", 音频VAE路径=""):
         work = Path(tempfile.mkdtemp(prefix="dsai_h3_tela_", dir=str(_temp_root())))
         progress = _comfy_progress()
         try:
@@ -181,22 +200,26 @@ class DsaiH3TelaSampler:
             info = read_identity(executable)
             log(f"tela {info[0] if info else '?'}：{executable}")
 
-            short = mode.split()[0]
-            width = backend.align_dimension(width)
-            height = backend.align_dimension(height)
-            frames = backend.frames_for_seconds(seconds)
+            short = MODES.get(模式, 模式)
+            sampler_name = SAMPLERS.get(采样器, 采样器)
+            vram_choice = VRAM_BUDGETS.get(显存预算, 显存预算)
+            audio_arg = AUDIO_MODES.get(声音, "generate")
+            lora_mode = LORA_MODES.get(LoRA模式, "branch")
+
+            width = backend.align_dimension(宽)
+            height = backend.align_dimension(高)
+            frames = backend.frames_for_seconds(时长秒)
 
             pictures = []
-            for index, image in enumerate((picture_1, picture_2, picture_3), start=1):
+            for index, image in enumerate((参考图1, 参考图2, 参考图3), start=1):
                 if image is None:
                     continue
-                path = _save_image(image, work / f"picture_{index}.png")
-                pictures.append(path)
-            first = _save_image(first_frame, work / "first.png") if first_frame is not None else None
-            last = _save_image(last_frame, work / "last.png") if last_frame is not None else None
+                pictures.append(_save_image(image, work / f"picture_{index}.png"))
+            first = _save_image(首帧, work / "first.png") if 首帧 is not None else None
+            last = _save_image(尾帧, work / "last.png") if 尾帧 is not None else None
 
-            guide = Path(guide_video_path.strip().strip('"')) if guide_video_path.strip() else None
-            ref_audio = Path(reference_audio_path.strip().strip('"')) if reference_audio_path.strip() else None
+            guide = Path(参考视频路径.strip().strip('"')) if 参考视频路径.strip() else None
+            ref_audio = Path(参考音频路径.strip().strip('"')) if 参考音频路径.strip() else None
             for label, path in (("参考视频", guide), ("参考音频", ref_audio)):
                 if path is not None and not path.is_file():
                     raise backend.TelaError(f"{label}不存在：{path}")
@@ -207,14 +230,14 @@ class DsaiH3TelaSampler:
             backend.validate_mode_inputs(short, pictures=pictures, guide=guide, ref_audio=ref_audio,
                                          first_frame=first, last_frame=last)
             if short == "Ref2VA" and not (pictures or guide or ref_audio):
-                log("Ref2VA 没接任何参考 → 按文生视频（T2VA）跑")
+                log("多模态参考没接任何参考 → 按文生视频（T2VA）跑")
 
             # 先看这台机器还有多少显存/内存，按预算跑，别把电脑拖死
             backend.free_comfy_memory()
-            plan = backend.plan_memory(vram_budget, ram_limit_mb)
+            plan = backend.plan_memory(vram_choice, 内存上限MB)
             log("资源预算：" + backend.describe_plan(plan))
 
-            # Viggle/Ref2VA 的视频引导：输出帧数不能超过引导视频帧数（tela: remake guide has N frames）
+            # 参考视频比请求时长短时，输出帧数会被 tela 拒绝
             if guide is not None:
                 guide_frames = backend.video_frames(guide)
                 if guide_frames > 0 and frames > guide_frames:
@@ -227,27 +250,25 @@ class DsaiH3TelaSampler:
                     frames = fixed
 
             weights = dict(
-                checkpoint=backend.resolve_weight("diffusion_models", checkpoint, checkpoint_path),
-                text_encoder=backend.resolve_weight("text_encoders", text_encoder, text_encoder_path),
-                video_vae=backend.resolve_weight("vae", video_vae, video_vae_path),
-                audio_vae=backend.resolve_weight("vae", audio_vae, audio_vae_path),
+                checkpoint=backend.resolve_weight("diffusion_models", 模型, 模型路径),
+                text_encoder=backend.resolve_weight("text_encoders", 文本编码器, 文本编码器路径),
+                video_vae=backend.resolve_weight("vae", 视频VAE, 视频VAE路径),
+                audio_vae=backend.resolve_weight("vae", 音频VAE, 音频VAE路径),
             )
             loras = []
-            if lora and lora != "none":
-                loras.append((backend.resolve_weight("loras", lora, ""), float(lora_strength), lora_mode))
+            if LoRA and LoRA != LORA_NONE:
+                loras.append((backend.resolve_weight("loras", LoRA, ""), float(LoRA强度), lora_mode))
 
             output = work / "tela_render.mp4"
             args = backend.build_command(
-                executable=executable, prompt=prompt, mode=short,
-                width=width, height=height, frames=frames, steps=int(steps),
-                seed=int(seed), sampler=sampler, cfg=float(cfg),
-                audio=("none" if audio_mode == "none" else "generate"),
-                vram_budget=plan["vram"], output=output, lora=loras,
+                executable=executable, prompt=提示词, mode=short,
+                width=width, height=height, frames=frames, steps=int(步数),
+                seed=int(种子), sampler=sampler_name, cfg=float(CFG),
+                audio=audio_arg, vram_budget=plan["vram"], output=output, lora=loras,
                 pictures=pictures, guide=guide, ref_audio=ref_audio,
                 first_frame=first, last_frame=last, **weights,
             )
             log("命令：" + " ".join(f'"{a}"' if " " in a else a for a in args))
-            # ComfyUI 的进度条按「百分比」走，不知道 tela 内部进度，就每隔 0.5 秒挪一格，到 99 停
             state = {"pct": 0}
 
             def tick():
@@ -283,6 +304,6 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "DsaiH3TelaRuntime": "dsai H3 Tela Runtime 🐒",
-    "DsaiH3TelaSampler": "dsai H3 Tela Sampler 🐒",
+    "DsaiH3TelaRuntime": "dsai H3 Tela 引擎检测 🐒",
+    "DsaiH3TelaSampler": "dsai H3 Tela 采样器 🐒",
 }

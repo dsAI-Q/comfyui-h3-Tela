@@ -652,8 +652,22 @@ class DsaiH3TelaSampler:
                 log(f"读回成片预计占 {need_mb / 1024:.1f} GB 内存（{read_frames} 帧）")
 
             output = work / "tela_render.mp4"
+            # Windows 命令行是 ANSI 编码（中文系统是 CP936），tela 却按 UTF-8 读 argv：
+            # 中文提示词直接放命令行会被读成乱码（实测「苹果和叉子」变成了别的画面）。
+            # 写成 UTF-8 文件用 --prompt @文件 传，tela 从文件读的是原始字节。
+            prompt_arg = 提示词
+            prompt_file = work / "prompt.txt"
+            try:
+                prompt_file.write_text(提示词, encoding="utf-8", newline="\n")
+                if str(prompt_file).isascii():
+                    prompt_arg = "@" + str(prompt_file)
+                else:
+                    log("临时目录不是纯英文路径，提示词只能直接放命令行；tela 读不了中文提示词时，"
+                        "把系统临时目录指到纯英文路径。")
+            except OSError as error:
+                log(f"写提示词文件失败（{error}），改走命令行传提示词。")
             args = backend.build_command(
-                executable=executable, prompt=提示词, mode=short,
+                executable=executable, prompt=prompt_arg, mode=short,
                 width=width, height=height, frames=frames, steps=int(步数),
                 seed=int(种子), sampler=sampler_name, cfg=float(CFG),
                 audio=audio_arg, vram_budget=plan["vram"], output=output, lora=loras,

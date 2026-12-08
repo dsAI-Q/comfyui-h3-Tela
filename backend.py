@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -85,6 +86,35 @@ def video_frames(path: Path) -> int:
         return 0
 
 
+def video_has_audio(path: Path) -> bool:
+    """这段视频有没有音轨（--audio forced 只能沿用有声音的参考视频）。"""
+    result = subprocess.run(
+        [_ffprobe(), "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    return bool((result.stdout or "").strip())
+
+
+def other_tela_processes() -> list[str]:
+    """已经在跑的 tela 进程（上次没退干净的残留会占着十几 GB 显存和内存）。只读不杀。"""
+    try:
+        if sys.platform == "win32":
+            result = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq tela.exe", "/FO", "CSV", "/NH"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=20,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return [line.split('","')[1] for line in (result.stdout or "").splitlines()
+                    if line.startswith('"') and len(line.split('","')) > 1]
+        result = subprocess.run(["pgrep", "-a", "tela"], capture_output=True,
+                                encoding="utf-8", errors="replace", timeout=20)
+        return [line.split()[0] for line in (result.stdout or "").splitlines() if line.strip()]
+    except Exception:
+        return []
+
+
 # ------------------------------------------------------------- hardware budget
 
 def system_memory_mb() -> tuple[int, int]:
@@ -160,6 +190,11 @@ def plan_memory(vram_choice: str = "auto", ram_limit_mb: int = 0,
     total_ram, avail_ram = system_memory_mb()
     gpu_total, gpu_free = gpu_memory_mb()
 
+    if not total_ram or not avail_ram:
+        log("读不到系统内存信息：这次没法给 tela 设内存上限，它会按物理内存自己算（留意内存占用）。")
+    if not gpu_total:
+        log("读不到显卡信息（nvidia-smi 不可用）：显存预算按 6GB 兜底。")
+
     if vram_choice and vram_choice != "auto":
         vram_arg = vram_choice
     else:
@@ -175,8 +210,17 @@ def plan_memory(vram_choice: str = "auto", ram_limit_mb: int = 0,
 
     if ram_limit_mb and ram_limit_mb > 0:
         ram_cap = int(ram_limit_mb)
+        if total_ram and ram_cap > total_ram:
+            # 上限写得比物理内存还大，tela 会以为内存很多而拼命占，反而容易把电脑拖死
+            log(f"内存上限MB（{ram_cap}）比总内存（{total_ram}）还大，按总内存算。")
+            ram_cap = total_ram
     else:
         ram_cap = max(4096, avail_ram - reserve_ram_mb) if avail_ram else 0
+    if ram_cap and avail_ram and avail_ram < 8192:
+        log(f"可用内存只剩 {avail_ram / 1024:.1f} GB：tela 的内存上限被压到 {ram_cap / 1024:.1f} GB，"
+            "可能会报内存不足；先关掉占内存的程序再跑更稳。")
+    if gpu_free and gpu_free < 6144:
+        log(f"空闲显存只有 {gpu_free / 1024:.1f} GB，tela 最低也要 6GB 左右，可能会显存不足。")
 
     return {
         "vram": vram_arg,
@@ -190,6 +234,17 @@ def plan_memory(vram_choice: str = "auto", ram_limit_mb: int = 0,
         "env": ({"H3_HOST_RAM_MB": str(ram_cap),
                  "H3_HOST_PIN_LIMIT_MB": str(ram_cap)} if ram_cap else {}),
     }
+
+
+def readback_memory_mb(width: int, height: int, frames: int) -> int:
+    """把成片读回成 ComfyUI 画面（float32 RGB）要占多少 MB 内存。"""
+    return int(max(0, int(frames)) * int(width) * int(height) * 3 * 4 // MB)
+
+
+def readback_budget_mb(plan: dict) -> int:
+    """读回画面允许占的内存：总内存的 45%（读不到总内存时按 12 GB 保守算）。"""
+    total = int(plan.get("ram_total_mb") or 0)
+    return int(total * 0.45) if total else 12288
 
 
 def describe_plan(plan: dict) -> str:
@@ -241,6 +296,13 @@ def pick_default(folder: str, patterns: tuple[str, ...]) -> str:
     return names[0] if names else ""
 
 
+def list_lora_names() -> list[str]:
+    """LoRA 加载器节点的下拉：全部 LoRA，H3 相关的排前面（不藏用户自己的文件）。"""
+    hints = ("h3", "minimax", "pika", "taomate", "anyflow", "pi_h3", "codecopsd")
+    names = list_models("loras")
+    return sorted(names, key=lambda n: (0 if any(h in n.lower() for h in hints) else 1, n.lower()))
+
+
 def resolve_weight(folder: str, chosen: str, override: str) -> Path:
     """chosen 是下拉框里的文件名；override 是用户填的绝对路径（优先）。"""
     if override and override.strip():
@@ -252,9 +314,37 @@ def resolve_weight(folder: str, chosen: str, override: str) -> Path:
         raise TelaError(f"No model selected ({folder}); you can also set the corresponding *_path input.")
     try:
         import folder_paths
-        return Path(folder_paths.get_full_path(folder, chosen))
+        full = folder_paths.get_full_path(folder, chosen)
     except Exception as error:
-        raise TelaError(f"Model {chosen} not found in {folder}: {error}")
+        raise TelaError(f"Model {chosen} not found in {folder}: {error}") from error
+    # get_full_path 找不到时返回 None（不是抛异常），Path(None) 会变成难懂的 TypeError
+    if not full or not Path(full).is_file():
+        raise TelaError(f"Model {chosen} not found in models/{folder}. "
+                        "Pick another one in the dropdown, or fill the corresponding *_path input.")
+    return Path(full)
+
+
+def resolve_lora(name: str) -> Path:
+    """LoRA 栈里的名字 → 真实文件。名字一般是相对 models/loras 的路径（可带子目录），
+    也接受绝对路径。"""
+    text = str(name).strip().strip('"')
+    if not text:
+        raise TelaError("The LoRA stack contains an empty LoRA name.")
+    path = Path(text)
+    if path.is_absolute():
+        if not path.is_file():
+            raise TelaError(f"LoRA file not found: {path}")
+        return path
+    try:
+        import folder_paths
+        full = folder_paths.get_full_path("loras", text)
+    except Exception:
+        full = None
+    if full and Path(full).is_file():
+        return Path(full)
+    if path.is_file():
+        return path.resolve()
+    raise TelaError(f"LoRA {text} not found in models/loras. Check the LoRA loader node's dropdown.")
 
 
 # ------------------------------------------------------------- mode rules
@@ -282,8 +372,112 @@ def validate_mode_inputs(mode: str, *, pictures=(), guides=(), ref_audios=(),
             raise TelaError("Reference audio needs a reference image or guide video.")
 
 
+def validate_forced_audio(guides=(), ref_audios=()) -> None:
+    """--audio forced 只能原样沿用「一路」干净的声音：恰好一段参考视频的原声，
+    或恰好一条独立音频。别的组合 tela 会在加载权重后才拒绝，先在本地说清楚。"""
+    guides = list(guides)
+    ref_audios = list(ref_audios)
+    if ref_audios:
+        raise TelaError("沿用参考原声（forced）只能有一路声音：参考音频和参考视频的原声不能同时用，"
+                        "请改成「生成声音」。")
+    if len(guides) != 1:
+        raise TelaError(f"沿用参考原声（forced）需要恰好接 1 段参考视频（现在 {len(guides)} 段）；"
+                        "没有视频或有多段视频时请用「生成声音」。")
+    if not video_has_audio(guides[0]):
+        raise TelaError(f"参考视频 {Path(guides[0]).name} 没有音轨，没法沿用原声；请用「生成声音」。")
+
 
 # ------------------------------------------------------------- lora stack
+
+LORA_SKIP_NAMES = {"", "none", "null", "不挂 lora"}
+
+
+def _lora_item(item):
+    """一条 LoRA 栈记录 → (名字, 强度)；认不出来的返回 (None, 0)。"""
+    if item is None:
+        return None, 0.0
+    if isinstance(item, dict):
+        name = item.get("lora", item.get("lora_name", item.get("name")))
+        strength = item.get("strength_model", item.get("strength", 1.0))
+    elif isinstance(item, (list, tuple)):
+        if len(item) < 2:
+            return None, 0.0
+        name, strength = item[0], item[1]
+    elif isinstance(item, (str, Path)):
+        name, strength = item, 1.0
+    else:
+        raise TelaError(f"Unsupported LoRA stack entry: {item!r}")
+    if name is None or str(name).strip().strip('"').lower() in LORA_SKIP_NAMES:
+        return None, 0.0
+    try:
+        strength = 1.0 if strength is None else float(strength)
+    except (TypeError, ValueError) as error:
+        raise TelaError(f"LoRA {name}: strength must be a number, got {strength!r}") from error
+    return str(name), strength
+
+
+def _is_number(value) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, str):
+        try:
+            float(value)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def _stack_records(stack):
+    """各家 LoRA 栈的外形不一样，先统一成「一条一条的记录」。"""
+    if stack is None:
+        return []
+    if isinstance(stack, dict):
+        return [stack]                           # 单条字典记录，没套列表
+    if not isinstance(stack, (list, tuple)):
+        raise TelaError(f"LoRA栈 expects a LoRA stack from a LoRA loader node, got {type(stack).__name__}.")
+    if not stack:
+        return []
+    if all(isinstance(x, (str, Path)) for x in stack):
+        return list(stack)                       # 一串名字：每个强度按 1.0 算
+    if isinstance(stack[0], (str, Path)) and len(stack) > 1 and _is_number(stack[1]):
+        return [stack]                           # 单条 (name, strength[, clip])，没套列表
+    return list(stack)
+
+
+def lora_stack_items(stack) -> list[tuple[str, float, float]]:
+    """LoRA 栈 → 标准 [(名字, 模型强度, CLIP 强度)]。不解析路径，原样传给别的节点也能用。
+
+    各家栈的格式不统一，这里都认：
+      * [(lora_name, model_strength, clip_strength), ...]   Easy-Use / Comfyroll / art-venture
+      * [{"lora": name, "strength": s, "clip_strength": c}, ...]  Efficiency 之类
+      * 单条记录（没套列表）、一串名字
+    """
+    items = []
+    for item in _stack_records(stack):
+        name, strength = _lora_item(item)
+        if name is None:
+            continue
+        clip = strength
+        if isinstance(item, (list, tuple)) and len(item) > 2 and _is_number(item[2]):
+            clip = float(item[2])
+        elif isinstance(item, dict):
+            for key in ("clip_strength", "strength_clip"):
+                if _is_number(item.get(key)):
+                    clip = float(item[key])
+                    break
+        items.append((name, strength, clip))
+    return items
+
+
+def lora_stack_entries(stack, mode: str = "branch") -> list[tuple[Path, float, str]]:
+    """别的 LoRA 加载节点输出的 LoRA 栈 → 本插件的 [(路径, 强度, 模式)]。
+    clip 强度对 tela 没意义（它没有 CLIP），只看模型强度。"""
+    return [(resolve_lora(name), strength, mode)
+            for name, strength, _clip in lora_stack_items(stack)]
+
 
 def merge_loras(entries) -> list[tuple[Path, float, str]]:
     """同一个文件只挂一次；强度 0 当作没挂（省显存也省一次加载）。"""
@@ -314,6 +508,27 @@ def validate_loras(checkpoint: Path, loras) -> None:
                 f"--ref-tokens codec, which this plugin does not enable; pick branch.")
 
 
+_HELP_CACHE: dict[tuple[str, float, int], str] = {}
+
+
+def cached_help(executable: Path) -> str:
+    """`tela render --help` 每次都要起一个进程；同一个引擎文件只问一次。"""
+    try:
+        stat = Path(executable).stat()
+        key = (str(executable), stat.st_mtime, stat.st_size)
+    except OSError:
+        return cli_help(executable)
+    if key not in _HELP_CACHE:
+        _HELP_CACHE[key] = cli_help(executable)
+    return _HELP_CACHE[key]
+
+
+def uses_guide(executable: Path, guides) -> bool:
+    """这段参考视频会不会被当成「重制引导」（--guide）传：只有引擎支持 --guide 且只接了一段视频时才是。
+    0.5.x 没有 --guide，参考视频一律走 --ref。"""
+    return len(list(guides)) == 1 and "--guide" in cached_help(executable)
+
+
 def build_command(
     *, executable: Path, prompt: str, mode: str, width: int, height: int, frames: int,
     steps: int, seed: int, sampler: str, cfg: float, audio: str, vram_budget: str,
@@ -324,7 +539,7 @@ def build_command(
     window_frames: int = 0, window_overlap: int = 0,
     window_blend: str = "auto", window_rope: str = "local",
 ) -> list[str]:
-    helpers = cli_help(executable)
+    helpers = cached_help(executable)
     if "--checkpoint" not in helpers:
         raise TelaError(
             "This tela is too old (render has no --checkpoint). The plugin needs 0.5.x: "
@@ -422,22 +637,53 @@ def run_tela(args: list[str], log_path: Path, progress=None, env: dict | None = 
 
 # ------------------------------------------------------------- read back
 
-def read_mp4(path: Path):
+def read_mp4(path: Path, max_frames: int = 0, progress=None):
+    """把成片读回成 IMAGE 批次 + AUDIO。
+
+    缓冲按 ffprobe 报的帧数一次分配（以前是先攒一串帧再 np.stack，峰值内存翻倍）。
+    max_frames>0 时只读前 max_frames 帧（提前收掉 ffmpeg，不算失败）；
+    progress 每 8 帧回调一次，用来响应 ComfyUI 的取消。
+    """
     import numpy as np
+
+    path = Path(path)
+    if not path.is_file():
+        raise TelaError(f"渲染结果文件不存在：{path}")
 
     probe = subprocess.run(
         [_ffprobe(), "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(path)],
+         "-show_entries", "stream=width,height,nb_frames", "-of", "json", str(path)],
         capture_output=True, encoding="utf-8", errors="replace", timeout=60,
         creationflags=CREATE_NO_WINDOW,
     )
     try:
-        width, height = (int(v) for v in (probe.stdout or "").strip().split("x")[:2])
-    except ValueError as error:
+        stream = json.loads(probe.stdout or "{}")["streams"][0]
+        width, height = int(stream["width"]), int(stream["height"])
+    except (ValueError, KeyError, IndexError, TypeError) as error:
         raise TelaError(f"Could not read output size: {path} ({probe.stderr[:200]})") from error
+    reported = str(stream.get("nb_frames") or "")
+    total = int(reported) if reported.isdigit() else 0
+    limit = max(0, int(max_frames or 0))
+    if limit and total:
+        total = min(total, limit)
 
     frame_bytes = width * height * 3
-    frames = []
+    blocks: list = []
+
+    def new_block(count: int):
+        try:
+            block = np.empty((count, height, width, 3), dtype=np.float32)
+        except (MemoryError, ValueError) as error:
+            need = readback_memory_mb(width, height, max(count, filled + 1))
+            raise TelaError(
+                f"内存不够读回成片：需要约 {need} MB（{count} 帧 {width}x{height}）。"
+                "请缩短时长、降低分辨率，或在「回读帧数上限」里填一个较小的帧数。"
+            ) from error
+        blocks.append(block)
+        return block
+
+    filled = 0
+    truncated = False
     error_log = tempfile.TemporaryFile()
     # 逐帧读，别把整段原始像素一次性读进内存（124 帧 1080p 会到几个 GB）
     process = subprocess.Popen(
@@ -445,31 +691,61 @@ def read_mp4(path: Path):
         stdout=subprocess.PIPE, stderr=error_log, creationflags=CREATE_NO_WINDOW,
     )
     try:
+        block = new_block(total) if total else None
         while True:
+            if limit and filled >= limit:
+                truncated = True
+                break
             chunk = process.stdout.read(frame_bytes)
             if not chunk or len(chunk) < frame_bytes:
                 break
-            frames.append(np.frombuffer(chunk, dtype=np.uint8)
-                          .reshape(height, width, 3).astype(np.float32) / 255.0)
-        process.wait(timeout=600)
+            frame = np.frombuffer(chunk, dtype=np.uint8).reshape(height, width, 3)
+            if block is None or filled >= sum(b.shape[0] for b in blocks):
+                # ffprobe 没报帧数，或实际帧数比它报的多：再开一块接着放
+                block = new_block(max(16, filled // 2))
+            offset = filled - sum(b.shape[0] for b in blocks[:-1])
+            block[offset] = frame
+            block[offset] *= 1.0 / 255.0
+            filled += 1
+            if progress and filled % 8 == 0:
+                progress()
+        if not truncated:
+            process.wait(timeout=600)
     finally:
         if process.poll() is None:
             process.kill()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+        if process.stdout:
+            process.stdout.close()
         error_log.seek(0)
         detail = error_log.read().decode("utf-8", "replace")[:400]
         error_log.close()
-    if process.returncode != 0:
+    if not truncated and process.returncode != 0:
         raise TelaError(f"Frame extraction failed: {detail}")
-    if not frames:
+    if not filled:
         raise TelaError("The rendered file has no frames.")
-    frames = np.stack(frames)
+    if len(blocks) == 1:
+        frames = blocks[0]
+        if filled < frames.shape[0]:
+            frames.resize((filled, height, width, 3), refcheck=False)
+    else:
+        used = sum(b.shape[0] for b in blocks[:-1])
+        frames = np.concatenate(blocks[:-1] + [blocks[-1][: filled - used]])
+    if truncated:
+        log(f"读回成片：只读前 {filled} 帧（回读帧数上限），后面的帧没有读进内存")
 
+    kept_seconds = filled / H3_FPS
     audio = subprocess.run(
         [_ffmpeg(), "-v", "error", "-i", str(path), "-vn", "-ac", "2", "-ar", "44100",
          "-f", "f32le", "-"],
         capture_output=True, timeout=600, creationflags=CREATE_NO_WINDOW,
     )
     samples = audio.stdout if audio.returncode == 0 else b""
+    if truncated and samples:
+        samples = samples[: int(44100 * kept_seconds) * 2 * 4]
     wave = None
     if samples:
         wav = np.frombuffer(samples, dtype=np.float32).copy()
@@ -477,7 +753,7 @@ def read_mp4(path: Path):
             wav = wav[: (wav.size // 2) * 2].reshape(-1, 2).T
             wave = wav
     if wave is None:
-        wave = np.zeros((2, int(44100 * len(frames) / H3_FPS)), dtype=np.float32)
+        wave = np.zeros((2, int(44100 * kept_seconds)), dtype=np.float32)
 
     import torch
     return torch.from_numpy(frames), {"waveform": torch.from_numpy(wave).unsqueeze(0), "sample_rate": 44100}

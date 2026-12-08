@@ -1,18 +1,18 @@
 {
-  "id": "917997b7-7a4c-43fc-860f-de170c887d81",
+  "id": "9baf61c4-9cc6-4ae6-a67e-bdcfd37934eb",
   "revision": 0,
-  "last_node_id": 5,
-  "last_link_id": 4,
+  "last_node_id": 9,
+  "last_link_id": 6,
   "nodes": [
     {
       "id": 1,
       "type": "LoadImage",
       "pos": [
         40,
-        120
+        520
       ],
       "size": [
-        320,
+        330,
         314
       ],
       "flags": {},
@@ -47,17 +47,169 @@
     },
     {
       "id": 2,
-      "type": "DsaiH3TelaSampler",
+      "type": "LoadVideo",
       "pos": [
-        400,
-        120
+        40,
+        880
       ],
       "size": [
-        560,
-        700
+        330,
+        110
       ],
       "flags": {},
       "order": 1,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LoadVideo"
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": []
+        }
+      ],
+      "widgets_values": [
+        "example.mp4"
+      ],
+      "widgets_values_named": {
+        "file": "example.mp4"
+      },
+      "title": "参考视频（可选，拖线到 参考视频1）"
+    },
+    {
+      "id": 3,
+      "type": "LoadAudio",
+      "pos": [
+        40,
+        1030
+      ],
+      "size": [
+        330,
+        110
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LoadAudio"
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": []
+        }
+      ],
+      "widgets_values": [
+        "example.wav"
+      ],
+      "widgets_values_named": {
+        "audio": "example.wav"
+      },
+      "title": "参考音频（可选，拖线到 参考音频1）"
+    },
+    {
+      "id": 4,
+      "type": "DsaiH3TelaLoraLoader",
+      "pos": [
+        40,
+        1180
+      ],
+      "size": [
+        330,
+        110
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "DsaiH3TelaLoraLoader"
+      },
+      "inputs": [
+        {
+          "name": "LoRA栈",
+          "type": "LORA_STACK",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LoRA栈",
+          "type": "LORA_STACK",
+          "links": [
+            5
+          ]
+        }
+      ],
+      "widgets_values": [
+        "不挂 LoRA",
+        ""
+      ],
+      "widgets_values_named": {
+        "LoRA": "不挂 LoRA",
+        "强度": ""
+      },
+      "title": "LoRA 1（比如加速）"
+    },
+    {
+      "id": 5,
+      "type": "DsaiH3TelaLoraLoader",
+      "pos": [
+        40,
+        1330
+      ],
+      "size": [
+        330,
+        130
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "DsaiH3TelaLoraLoader"
+      },
+      "inputs": [
+        {
+          "name": "LoRA栈",
+          "type": "LORA_STACK",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LoRA栈",
+          "type": "LORA_STACK",
+          "links": [
+            6
+          ]
+        }
+      ],
+      "widgets_values": [
+        "不挂 LoRA",
+        ""
+      ],
+      "widgets_values_named": {
+        "LoRA": "不挂 LoRA",
+        "强度": ""
+      },
+      "title": "LoRA 2（比如人物/风格）"
+    },
+    {
+      "id": 6,
+      "type": "DsaiH3TelaSampler",
+      "pos": [
+        420,
+        120
+      ],
+      "size": [
+        580,
+        860
+      ],
+      "flags": {},
+      "order": 5,
       "mode": 0,
       "properties": {
         "Node name for S&R": "DsaiH3TelaSampler"
@@ -79,6 +231,24 @@
           "name": "参考图1",
           "type": "IMAGE",
           "link": 1,
+          "shape": 7
+        },
+        {
+          "name": "参考视频1",
+          "type": "VIDEO",
+          "link": null,
+          "shape": 7
+        },
+        {
+          "name": "参考音频1",
+          "type": "AUDIO",
+          "link": null,
+          "shape": 7
+        },
+        {
+          "name": "LoRA栈",
+          "type": "LORA_STACK",
+          "link": 6,
           "shape": 7
         }
       ],
@@ -145,6 +315,8 @@
         "",
         "",
         "",
+        "",
+        "分支 branch（推荐）",
         ""
       ],
       "widgets_values_named": {
@@ -180,24 +352,26 @@
         "窗口混合": "自动",
         "窗口锚点": "本窗坐标 local",
         "种子": -1,
-        "参考视频1": "",
-        "参考视频2": "",
-        "参考视频3": "",
-        "参考音频1": "",
-        "参考音频2": "",
-        "参考音频3": "",
+        "参考视频1路径": "",
+        "参考视频2路径": "",
+        "参考视频3路径": "",
+        "参考音频1路径": "",
+        "参考音频2路径": "",
+        "参考音频3路径": "",
         "模型路径": "",
         "文本编码器路径": "",
         "视频VAE路径": "",
-        "音频VAE路径": ""
+        "音频VAE路径": "",
+        "LoRA模式": "分支 branch（推荐）",
+        "回读帧数上限": ""
       },
       "title": "dsai H3 Tela 采样器 🐒"
     },
     {
-      "id": 3,
+      "id": 7,
       "type": "CreateVideo",
       "pos": [
-        1020,
+        1060,
         120
       ],
       "size": [
@@ -205,7 +379,7 @@
         160
       ],
       "flags": {},
-      "order": 2,
+      "order": 6,
       "mode": 0,
       "properties": {
         "Node name for S&R": "CreateVideo"
@@ -240,10 +414,10 @@
       "title": "拼成 24fps 视频"
     },
     {
-      "id": 4,
+      "id": 8,
       "type": "SaveVideo",
       "pos": [
-        1380,
+        1420,
         120
       ],
       "size": [
@@ -251,7 +425,7 @@
         320
       ],
       "flags": {},
-      "order": 3,
+      "order": 7,
       "mode": 0,
       "properties": {
         "Node name for S&R": "SaveVideo"
@@ -284,18 +458,18 @@
       "title": "保存成片"
     },
     {
-      "id": 5,
+      "id": 9,
       "type": "Note",
       "pos": [
         40,
-        470
+        120
       ],
       "size": [
         330,
-        240
+        370
       ],
       "flags": {},
-      "order": 4,
+      "order": 8,
       "mode": 0,
       "properties": {
         "Node name for S&R": "Note"
@@ -303,7 +477,7 @@
       "inputs": [],
       "outputs": [],
       "widgets_values": [
-        "用法：\n1. 打开「参考图」节点，选一张你自己的图（会当成 <Picture 1>）。\n2. 采样器里确认四个模型下拉：模型=H3 ref2va、文本编码器=qwen3vl 32b int8、视频VAE=int8_convrot（0.5.x 要 INT8）、音频VAE=fp32。\n3. 提示词里用 <Picture 1> 指代参考图；想要更长就调「时长秒」。\n4. 直接点运行。显存/内存预算默认自动，会按你的机器算，不用改。"
+        "用法：\n1. 「参考图」选一张你自己的图（会当成 <Picture 1>）。\n2. 要参考视频/音频：把「加载视频」「加载音频」的输出拖到采样器的 参考视频1 / 参考音频1，没连线就不生效。提示词里用 <Video 1> <Audio 1> 指代。\n3. 要挂 LoRA：两个「LoRA 加载器」各选一个（加速 + 人物/风格），已经串好接到 LoRA栈；选「不挂 LoRA」就不起作用。\n4. 采样器里确认四个模型下拉：模型=H3 ref2va、文本编码器=qwen3vl 32b int8、视频VAE=int8_convrot（0.5.x 要 INT8）、音频VAE=fp32。\n5. 直接点运行。显存/内存预算默认自动，会按你的机器算，不用改。"
       ],
       "title": "先看这里"
     }
@@ -313,33 +487,49 @@
       1,
       1,
       0,
-      2,
+      6,
       2,
       "IMAGE"
     ],
     [
       2,
-      2,
+      6,
       0,
-      3,
+      7,
       0,
       "IMAGE"
     ],
     [
       3,
-      2,
+      6,
       1,
-      3,
+      7,
       1,
       "AUDIO"
     ],
     [
       4,
-      3,
+      7,
       0,
-      4,
+      8,
       0,
       "VIDEO"
+    ],
+    [
+      5,
+      4,
+      0,
+      5,
+      0,
+      "LORA_STACK"
+    ],
+    [
+      6,
+      5,
+      0,
+      6,
+      5,
+      "LORA_STACK"
     ]
   ],
   "floatingLinks": [],

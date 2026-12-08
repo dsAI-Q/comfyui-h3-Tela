@@ -28,6 +28,7 @@ SAMPLERS = {
 }
 VRAM_BUDGETS = {
     "自动（按空闲显存算）": "auto",
+    "6GB": "6gb",
     "8GB": "8gb",
     "12GB": "12gb",
     "16GB": "16gb",
@@ -410,7 +411,8 @@ class DsaiH3TelaSampler:
             "CFG": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.1, "tooltip":
                              "提示词引导强度。分窗时必须是 1.0，一般保持 1.0~3。"}),
             "显存预算": (list(VRAM_BUDGETS), {
-                "tooltip": "给引擎的显存上限：自动=按空闲显存取最高档；显存紧就手动降一档。"}),
+                "tooltip": "给引擎的显存上限：自动=按空闲显存取最高档；显存紧就手动降一档。"
+                           "6GB 最省显存（分块流式，最慢），8/12/16/24 依次更宽松。"}),
             "内存上限MB": ("INT", {"default": 0, "min": 0, "max": 262144, "step": 1024, "tooltip":
                                   "引擎最多用多少内存（MB）。0=自动按本机留余量；机器小就填小，比如 12288。"}),
             "声音": (list(AUDIO_MODES), {

@@ -26,9 +26,18 @@ python install.py
 | 节点 | 用途 |
 | --- | --- |
 | **dsai H3 Tela 引擎检测 🐒** | 看引擎装没装、是哪一版；「操作」选「安装或更新」可以强制换成最新版 |
+| **dsai H3 Tela LoRA 加载器 🐒** | 一次挂一个 LoRA，输出标准 LoRA 栈；几个加载器串起来就是多 LoRA |
 | **dsai H3 Tela 采样器 🐒** | 一个节点覆盖 文生视频（T2VA）/ 首尾帧（FL2VA）/ 多模态参考（Ref2VA），参数全部中文 |
 
 采样节点输出 `images`（24 fps 的 IMAGE 批次）、`audio`（AUDIO）和 `mp4`（成片路径）。接 ComfyUI 自带的 **Create Video**（24 fps）→ **SaveVideo** 就能存片。
+
+### 为什么 LoRA 要用它自带的加载器
+
+H3 的 LoRA 是 **tela 引擎**在推理时挂的（`--lora 文件:强度:branch|fold`），权重由引擎自己读，
+不走 ComfyUI 的 MODEL。所以 ComfyUI 自带的 `Load LoRA`、rgthree 的 LoRA 加载器、Easy-Use 的堆栈都接不上：
+它们改的是 MODEL 权重，而这个采样器根本没有 MODEL 输入口。
+本插件的加载器输出的是标准 `LORA_STACK`（名字 + 模型强度 + CLIP 强度），可以一个串一个，
+别的认 LoRA 栈的节点也认它；真正挂 LoRA 的还是采样器。
 
 ## 需要哪些模型
 
@@ -89,15 +98,18 @@ python install.py
 不分窗（窗口帧数=0）时就是一遍过，显存够就最快；显存不够 tela 会自动降级分窗。
 ## 示例 workflow
 
-`example_workflows/dsai_h3_tela_ref2va.json`：一张参考图 → Ref2VA → Create Video(24fps) → Save Video。
+`example_workflows/dsai_h3_tela_ref2va.json`：一张参考图 + 两个 LoRA 加载器 → Ref2VA → Create Video(24fps) → Save Video。
+「加载视频」「加载音频」两个节点也摆在旁边（没连线）。
 
 导入方法：打开 ComfyUI 页面，把 JSON 拖进画布，或菜单 Workflow → Open 选它。导入后：
 
 1. 「参考图」节点换成你自己的图（会当成 `<Picture 1>`）
-2. 采样器里确认四个下拉：模型=H3 ref2va、文本编码器=qwen3vl 32b int8、
+2. 要参考视频/音频：把「加载视频」「加载音频」的输出拖到采样器的 `参考视频1` / `参考音频1`
+3. 要挂 LoRA：在两个「LoRA 加载器」里各选一个（保持「不挂 LoRA」就不起作用）
+4. 采样器里确认四个下拉：模型=H3 ref2va、文本编码器=qwen3vl 32b int8、
    视频VAE=**int8_convrot**（0.5.x 的 ABI 4 要 INT8）、音频VAE=fp32
-3. 提示词里用 `<Picture 1>` 指代参考图；想更长就调「时长秒」
-4. 直接运行，显存/内存预算按「自动」走
+5. 提示词里用 `<Picture 1>` 指代参考图；想更长就调「时长秒」
+6. 直接运行，显存/内存预算按「自动」走
 
 ## 三个模式怎么用
 
@@ -105,28 +117,54 @@ python install.py
 - **首尾帧（FL2VA）**：接「首帧」，可选「尾帧」。
 - **多模态参考（Ref2VA）**：最多 9 张参考图、3 段参考视频、3 段参考音频。节点上先只显示「参考图1 / 参考视频1 / 参考音频1」，连一张（或填一段）就自动长出下一个；提示词里用 `<Picture 1>`、`<Video 1>`、`<Audio 1>` 指代。
 
+参考图/视频/音频的接法一样，都是连线：
+
+| 参考 | 接什么 | 节点上长出的口 |
+| --- | --- | --- |
+| 图 | ComfyUI 自带的 **Load Image**（或任何输出 IMAGE 的节点） | `参考图1` … `参考图9` |
+| 视频 | ComfyUI 自带的 **Load Video**（输出 VIDEO） | `参考视频1` … `参考视频3` |
+| 音频 | ComfyUI 自带的 **Load Audio**（输出 AUDIO） | `参考音频1` … `参考音频3` |
+
+旧版「参考视频N路径 / 参考音频N路径」输入框还留着（接了线或填了值才显示），老工作流不用改；
+同一个参考既连线又填路径会直接报错，不猜你要用哪个。
+
 尺寸会按 32 自动对齐，时长按 tela 的 17k+5 帧自动对齐，日志里会写「实际多少帧 / 多少秒」。
 
-**参考视频比请求时长短时**，插件会自动把时长压到参考视频的长度（tela 的要求，否则会报
-`remake guide has N frames, M needed`）。
+**参考视频比请求时长短时**：只有引擎支持 `--guide`（把视频当「重制引导」）时，插件才会把时长压到参考视频的长度
+（否则 tela 会报 `remake guide has N frames, M needed`）。tela 0.5.x 没有 `--guide`，参考视频走 `--ref`，
+只是参考，不会缩短成片。
 
+### 声音
+
+| 声音 | 传给 tela | 说明 |
+| --- | --- | --- |
+| 生成声音 | `--audio generate` | 默认，引擎自己配声音 |
+| 不要声音 | `--audio none` | 成片没有音轨 |
+| 沿用参考原声 forced | `--audio forced` | 只能有**恰好 1 段带音轨的参考视频**；参考音频和参考视频原声不能同时用（插件会提前拦） |
+
+### 读回帧数上限
+
+成片会被解码成 IMAGE 批次读回 ComfyUI（方便接预览/后续节点），这一步占内存。开跑前插件会算一遍，
+超过本机留给它的预算就直接报错并告诉你怎么改。机器内存紧时可以填 `回读帧数上限`（帧数）：
+成片 mp4 仍然完整保存，只是读回的画面和音频截到这么多帧。
 
 ## 多个 LoRA 同时挂（加速 + 人物 + 风格）
 
-tela 的 `--lora` 是可重复参数，插件把它拆成了 4 个槽位：`LoRA1` / `LoRA2` / `LoRA3` / `LoRA4`，每个槽有自己的强度和模式。
+用 **dsai H3 Tela LoRA 加载器**：一个加载器选一个 LoRA、填强度；把上一个加载器的 `LoRA栈` 接到下一个的 `LoRA栈`，
+最后一个接到采样器的 `LoRA栈`。想挂几个串几个，顺序就是叠加顺序。
 
-- 节点默认只显示 `LoRA1`，选了一个 LoRA 才会长出 `LoRA2`，依次到第 4 个
-- 每个槽的强度单独调（加速类 1.0，风格/人物类 0.6~0.8 常见）
-- 「模式」默认 `分支 branch（推荐）`；**INT4 / NVFP4 基底只能用 branch**，fold 要融进权重而量化过的权重融不了
+- 采样器上的 `LoRA模式` 是栈里所有 LoRA 共用的：`分支 branch（推荐）`；**INT4 / NVFP4 基底只能用 branch**，
+  fold 要融进权重而量化过的权重融不了
 - 同一个文件选两次、或强度填 0，会被自动跳过（日志里会写「已跳过」）
+- 兼容：采样器上原来的 `LoRA1`~`LoRA4` 四个槽还在（留空时自动隐藏），老工作流照常跑
 
 典型组合：
 
-| 目的 | 槽位 |
+| 目的 | 加载器 |
 | --- | --- |
-| 加速 + 风格 | `LoRA1` = 4 步加速 LoRA（branch, 1.0）＋ `LoRA2` = 电影感/风格 LoRA（branch, 0.6~0.8） |
-| 加速 + 人物 | `LoRA1` = 加速 LoRA（branch）＋ `LoRA2` = 人物 LoRA（branch, 0.8） |
-| 只加速 | 只填 `LoRA1`，其余保持「不挂 LoRA」 |
+| 加速 + 风格 | 加载器1 = 4 步加速 LoRA（1.0）＋ 加载器2 = 电影感/风格 LoRA（0.6~0.8） |
+| 加速 + 人物 | 加载器1 = 加速 LoRA（1.0）＋ 加载器2 = 人物 LoRA（0.8） |
+| 只加速 | 只用加载器1 |
 
 每个 branch LoRA 会额外吃显存（小的约 0.2 GB，几 GB 的大 LoRA 就按大小算），显存紧就把「显存预算」降一档。
 
@@ -155,8 +193,13 @@ tela 的 CLI 不输出百分比，所以插件里的进度条是**估算**：每
 | 下载很慢/失败 | 挂加速器后重启；或按上面的离线安装放 zip |
 | 引擎装上但报 CUDA 错误 | 更新 NVIDIA 驱动；用 **dsai H3 Tela Runtime** 节点看版本 |
 | 报 `ffmpeg not found` | ComfyUI 的 PATH 里要有 `ffmpeg` 和 `ffprobe` |
-| 报 `remake guide has N frames, M needed` | 参考视频太短，把 `seconds` 调小（插件已自动收敛，老版本还会遇到） |
+| 报 `remake guide has N frames, M needed` | 参考视频太短：只有引擎支持 `--guide` 时才会遇到，把「时长秒」调小 |
 | 报 `image-only checkpoint has no audio stream` | 选成 image 模型了，换成 ref2va / fl2va 的视频模型 |
+| 报 `参考视频1同时接了输入又填了「参考视频1路径」` | 同一个参考只能给一个来源：清空路径框，或断开连线 |
+| 报 `参考视频1需要接一个 VIDEO（来自「加载视频」节点）` | 接的不是 VIDEO 类型，改用 ComfyUI 自带的 Load Video |
+| 报 `把成片读回 ComfyUI 需要约 X GB 内存…超过了` | 缩短「时长秒」、降分辨率，或填「回读帧数上限」（成片仍完整保存） |
+| 报 `空闲显存只有 X GB，tela 最低也要 6GB 左右` | 关掉占显卡的程序（浏览器、游戏、其他生成工具），或等上一个任务结束 |
+| 日志里 `检测到 N 个已经在跑的 tela 进程` | 上次没退干净的任务占着显存和内存，任务管理器里结束掉再跑 |
 
 ## 致谢
 

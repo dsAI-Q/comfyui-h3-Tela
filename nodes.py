@@ -55,6 +55,44 @@ WINDOW_ROPES = {
 LORA_NONE = "不挂 LoRA"
 
 
+def _lora_slot(index: int, loras: list[str]) -> dict:
+    """旧版 LoRA 槽（已弃用，留着是为了老工作流还能跑）。
+    控件顺序不能动：老工作流按位置存值，动了就会全部错位。"""
+    return {
+        f"LoRA{index}": (loras, {"tooltip": "旧版 LoRA 槽（已弃用，建议改用「LoRA 加载器」接 LoRA栈）。"
+                                          "选「不挂 LoRA」就不生效。"}),
+        f"LoRA{index}强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05,
+                                     "tooltip": "这个 LoRA 的强度。0 = 不生效，1 = 原样，越大效果越重。"}),
+        f"LoRA{index}模式": (list(LORA_MODES), {
+            "tooltip": "分支 branch：不动基底权重，推荐，INT4/NVFP4 只能用这个；"
+                       "融合 fold：把 LoRA 融进权重，只有 INT8/BF16 基底能用。"}),
+    }
+
+
+def _image_ref(index: int) -> tuple:
+    return ("IMAGE", {"tooltip": f"多模态参考用：参考图 {index}，提示词里写 <Picture {index}> 指代。"
+                                 "连上一张才长出下一张。"})
+
+
+def _video_ref(index: int) -> tuple:
+    return ("VIDEO", {"tooltip": f"多模态参考用：参考视频 {index}（接「加载视频」），提示词里写 <Video {index}>；"
+                                 "视频自带的声音也会一起用上。"})
+
+
+def _audio_ref(index: int) -> tuple:
+    return ("AUDIO", {"tooltip": f"多模态参考用：参考音频 {index}（接「加载音频」），提示词里写 <Audio {index}>。"})
+
+
+def _video_path(index: int) -> tuple:
+    return ("STRING", {"default": "", "tooltip": f"旧版：直接填参考视频 {index} 的本地路径（已弃用，"
+                                                 "改成接「加载视频」）。和连线二选一。"})
+
+
+def _audio_path(index: int) -> tuple:
+    return ("STRING", {"default": "", "tooltip": f"旧版：直接填参考音频 {index} 的本地路径（已弃用，"
+                                                 "改成接「加载音频」）。和连线二选一。"})
+
+
 def _temp_root() -> Path:
     """临时目录优先用 ComfyUI temp，但要求路径全 ASCII：
     tela 历史上读不了非 ASCII 路径，中文用户名/中文 ComfyUI 目录会在这里炸。"""
@@ -267,16 +305,19 @@ class DsaiH3TelaRuntime:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "操作": (["检查", "安装或更新"],),
+                "操作": (["检查", "安装或更新"], {
+                    "tooltip": "检查=只看引擎装没装、是哪一版；安装或更新=重新下载官方最新版。"}),
             },
             "optional": {},
         }
 
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("状态",)
+    OUTPUT_TOOLTIPS = ("引擎的状态文字：装没装、版本号、exe 路径。",)
     FUNCTION = "execute"
     CATEGORY = CATEGORY
     OUTPUT_NODE = True
+    DESCRIPTION = "检查或安装 tela 引擎。鼠标停在参数上 0.5 秒会显示中文说明。"
 
     def execute(self, 操作="检查"):
         before = runtime_info()
@@ -297,18 +338,24 @@ class DsaiH3TelaLoraLoader:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "LoRA": ([LORA_NONE] + backend.list_lora_names(),),
-                "强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "LoRA": ([LORA_NONE] + backend.list_lora_names(), {
+                    "tooltip": "要挂的 LoRA 文件（models/loras 里的）。"
+                               "选「不挂 LoRA」就只把上游的栈原样传下去。"}),
+                "强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05,
+                                 "tooltip": "这个 LoRA 的强度。0 = 不生效，1 = 原样，越大效果越重。"}),
             },
             "optional": {
-                "LoRA栈": ("LORA_STACK",),
+                "LoRA栈": ("LORA_STACK", {
+                    "tooltip": "上一个加载器的「LoRA栈」接这里，多个 LoRA 就会串成一条。"}),
             },
         }
 
     RETURN_TYPES = ("LORA_STACK",)
     RETURN_NAMES = ("LoRA栈",)
+    OUTPUT_TOOLTIPS = ("LoRA 栈：接给「dsai H3 Tela 采样器」的 LoRA栈。",)
     FUNCTION = "execute"
     CATEGORY = CATEGORY
+    DESCRIPTION = "一次挂一个 LoRA，串成 LoRA 栈。鼠标停在参数上 0.5 秒会显示中文说明。"
 
     def execute(self, LoRA=LORA_NONE, 强度=1.0, LoRA栈=None):
         stack = backend.lora_stack_items(LoRA栈)
@@ -340,87 +387,117 @@ class DsaiH3TelaSampler:
         audio_vaes = backend.list_models("vae", ("audio_vae",))
         loras = [LORA_NONE] + backend.list_lora_names()
 
-        return {
-            "required": {
-                "模式": (list(MODES),),
-                "提示词": ("STRING", {"multiline": True, "default": ""}),
-                "宽": ("INT", {"default": 832, "min": 64, "max": 4096, "step": 32}),
-                "高": ("INT", {"default": 480, "min": 64, "max": 4096, "step": 32}),
-                "时长秒": ("FLOAT", {"default": 0.92, "min": 0.5, "max": 60.0, "step": 0.04}),
-                "步数": ("INT", {"default": 5, "min": 1, "max": 50}),
-                "采样器": (list(SAMPLERS),),
-                "CFG": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.1}),
-                "显存预算": (list(VRAM_BUDGETS),),
-                "内存上限MB": ("INT", {"default": 0, "min": 0, "max": 262144, "step": 1024}),
-                "声音": (list(AUDIO_MODES),),
-                "模型": (checkpoints or [""],),
-                "文本编码器": (text_encoders or [""],),
-                "视频VAE": (video_vaes or [""],),
-                "音频VAE": (audio_vaes or [""],),
-                # 旧的 LoRA 槽（已弃用，留着是为了老工作流还能跑）。新做法：LoRA 加载器 → LoRA栈。
-                # 控件顺序不能动：老工作流按位置存值，动了就会全部错位。
-                "LoRA1": (loras,),
-                "LoRA1强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "LoRA1模式": (list(LORA_MODES),),
-                "LoRA2": (loras,),
-                "LoRA2强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "LoRA2模式": (list(LORA_MODES),),
-                "LoRA3": (loras,),
-                "LoRA3强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "LoRA3模式": (list(LORA_MODES),),
-                "LoRA4": (loras,),
-                "LoRA4强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "LoRA4模式": (list(LORA_MODES),),
-                # 长视频分窗：0 = 交给 tela 自动（显存不够才分窗）
-                "窗口帧数": ("INT", {"default": 0, "min": 0, "max": 1000, "step": 1}),
-                "重叠帧数": ("INT", {"default": 0, "min": 0, "max": 500, "step": 1}),
-                "窗口混合": (list(WINDOW_BLENDS),),
-                "窗口锚点": (list(WINDOW_ROPES),),
-                # 种子放最后：有的前端会额外塞一个“生成后控制”值，放最后才能保证前面参数不错位
-                "种子": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-            },
-            "optional": {
-                "首帧": ("IMAGE",),
-                "尾帧": ("IMAGE",),
-                "参考图1": ("IMAGE",),
-                "参考图2": ("IMAGE",),
-                "参考图3": ("IMAGE",),
-                "参考图4": ("IMAGE",),
-                "参考图5": ("IMAGE",),
-                "参考图6": ("IMAGE",),
-                "参考图7": ("IMAGE",),
-                "参考图8": ("IMAGE",),
-                "参考图9": ("IMAGE",),
-                # 参考视频/音频和参考图一样：接一个连一个（前端脚本按需展开）
-                "参考视频1": ("VIDEO",),
-                "参考视频2": ("VIDEO",),
-                "参考视频3": ("VIDEO",),
-                "参考音频1": ("AUDIO",),
-                "参考音频2": ("AUDIO",),
-                "参考音频3": ("AUDIO",),
-                # LoRA 栈：接「dsai H3 Tela LoRA 加载器」，或 Easy-Use / Comfyroll 之类的 LoRA 栈节点
-                "LoRA栈": ("LORA_STACK",),
-                # 旧版填路径的框（已弃用，留着是为了老工作流还能跑）
-                "参考视频1路径": ("STRING", {"default": ""}),
-                "参考视频2路径": ("STRING", {"default": ""}),
-                "参考视频3路径": ("STRING", {"default": ""}),
-                "参考音频1路径": ("STRING", {"default": ""}),
-                "参考音频2路径": ("STRING", {"default": ""}),
-                "参考音频3路径": ("STRING", {"default": ""}),
-                "模型路径": ("STRING", {"default": ""}),
-                "文本编码器路径": ("STRING", {"default": ""}),
-                "视频VAE路径": ("STRING", {"default": ""}),
-                "音频VAE路径": ("STRING", {"default": ""}),
-                # 新控件一律追加在最后，老工作流的 widgets_values 位置才不会错
-                "LoRA模式": (list(LORA_MODES),),
-                "回读帧数上限": ("INT", {"default": 0, "min": 0, "max": 100000, "step": 1}),
-            },
+        # 控件顺序不能动：老工作流按位置存值，动了就会全部错位。
+        # 每个输入都带一句中文 tooltip：鼠标停在参数上 0.5 秒后由 ComfyUI 原生提示显示。
+        required = {
+            "模式": (list(MODES), {
+                "tooltip": "生成方式：文生视频=只写提示词；首尾帧=要接「首帧」（可选「尾帧」）；"
+                           "多模态参考=接参考图/视频/音频。"}),
+            "提示词": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                 "画面和声音的文字描述。多模态参考时用 <Picture 1>、<Video 1>、"
+                                 "<Audio 1> 指代接进来的参考。"}),
+            "宽": ("INT", {"default": 832, "min": 64, "max": 4096, "step": 32, "tooltip":
+                          "成片宽度（像素），自动按 32 对齐。显存不够先降分辨率。"}),
+            "高": ("INT", {"default": 480, "min": 64, "max": 4096, "step": 32, "tooltip":
+                          "成片高度（像素），自动按 32 对齐。"}),
+            "时长秒": ("FLOAT", {"default": 0.92, "min": 0.5, "max": 60.0, "step": 0.04, "tooltip":
+                                "成片时长（秒），自动按 17k+5 帧对齐；最长 60 秒，长视频靠分窗。"}),
+            "步数": ("INT", {"default": 5, "min": 1, "max": 50, "tooltip":
+                            "去噪步数：越多越细也越慢。快速 lcm 配 4~5 步，标准 euler 约 12 步。"}),
+            "采样器": (list(SAMPLERS), {
+                "tooltip": "快速 lcm：配 4~5 步加速 LoRA 最快；标准 euler：慢但稳；"
+                           "流式 piflow：配 pi-H3 专用权重。"}),
+            "CFG": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.1, "tooltip":
+                             "提示词引导强度。分窗时必须是 1.0，一般保持 1.0~3。"}),
+            "显存预算": (list(VRAM_BUDGETS), {
+                "tooltip": "给引擎的显存上限：自动=按空闲显存取最高档；显存紧就手动降一档。"}),
+            "内存上限MB": ("INT", {"default": 0, "min": 0, "max": 262144, "step": 1024, "tooltip":
+                                  "引擎最多用多少内存（MB）。0=自动按本机留余量；机器小就填小，比如 12288。"}),
+            "声音": (list(AUDIO_MODES), {
+                "tooltip": "生成声音=引擎自己配音；不要声音=成片无音轨；"
+                           "沿用参考原声=只能有恰好 1 段带声音的参考视频。"}),
+            "模型": (checkpoints or [""], {
+                "tooltip": "H3 视频 checkpoint（models/diffusion_models 里带 ref2va / fl2va 的）。"}),
+            "文本编码器": (text_encoders or [""], {
+                "tooltip": "文本编码器权重（models/text_encoders），一般是 qwen3vl 32b int8。"}),
+            "视频VAE": (video_vaes or [""], {
+                "tooltip": "视频解码器权重（models/vae）。tela 0.5.x 要选 int8_convrot 那个。"}),
+            "音频VAE": (audio_vaes or [""], {
+                "tooltip": "音频解码器权重（models/vae），一般是 fp32 那个。"}),
         }
+        # 旧的 LoRA 槽（已弃用，留着是为了老工作流还能跑）。新做法：LoRA 加载器 → LoRA栈。
+        for index in (1, 2, 3, 4):
+            required.update(_lora_slot(index, loras))
+        # 长视频分窗：0 = 交给 tela 自动（显存不够才分窗）
+        required["窗口帧数"] = ("INT", {"default": 0, "min": 0, "max": 1000, "step": 1, "tooltip":
+                                       "长视频分窗：每窗多少帧。0 = 交给引擎自动（显存不够才分窗）。"})
+        required["重叠帧数"] = ("INT", {"default": 0, "min": 0, "max": 500, "step": 1, "tooltip":
+                                       "相邻两窗重叠多少帧，建议窗宽的 1/3~1/2，必须小于窗口帧数。"})
+        required["窗口混合"] = (list(WINDOW_BLENDS), {
+            "tooltip": "重叠区怎么融合：自动 / 平均 / 固定上一窗 / 热身步进。"})
+        required["窗口锚点"] = (list(WINDOW_ROPES), {
+            "tooltip": "每窗的位置坐标：本窗坐标快；全局坐标更连贯但更慢。"})
+        # 种子放最后：有的前端会额外塞一个“生成后控制”值，放最后才能保证前面参数不错位
+        required["种子"] = ("INT", {"default": -1, "min": -1, "max": 2147483647, "tooltip":
+                                   "-1 = 每次随机；填固定数字可复现同一个结果。"})
+
+        optional = {
+            "首帧": ("IMAGE", {"tooltip": "首尾帧模式用：视频第一帧的画面（接「加载图像」）。"}),
+            "尾帧": ("IMAGE", {"tooltip": "首尾帧模式用：视频最后一帧的画面，可不接。"}),
+            "参考图1": _image_ref(1),
+            "参考图2": _image_ref(2),
+            "参考图3": _image_ref(3),
+            "参考图4": _image_ref(4),
+            "参考图5": _image_ref(5),
+            "参考图6": _image_ref(6),
+            "参考图7": _image_ref(7),
+            "参考图8": _image_ref(8),
+            "参考图9": _image_ref(9),
+            # 参考视频/音频和参考图一样：接一个连一个（前端脚本按需展开）
+            "参考视频1": _video_ref(1),
+            "参考视频2": _video_ref(2),
+            "参考视频3": _video_ref(3),
+            "参考音频1": _audio_ref(1),
+            "参考音频2": _audio_ref(2),
+            "参考音频3": _audio_ref(3),
+            # LoRA 栈：接「dsai H3 Tela LoRA 加载器」，或 Easy-Use / Comfyroll 之类的 LoRA 栈节点
+            "LoRA栈": ("LORA_STACK", {
+                "tooltip": "接「dsai H3 Tela LoRA 加载器」的 LoRA栈（可串多个），也认别的 LoRA 栈节点。"}),
+            # 旧版填路径的框（已弃用，留着是为了老工作流还能跑）
+            "参考视频1路径": _video_path(1),
+            "参考视频2路径": _video_path(2),
+            "参考视频3路径": _video_path(3),
+            "参考音频1路径": _audio_path(1),
+            "参考音频2路径": _audio_path(2),
+            "参考音频3路径": _audio_path(3),
+            "模型路径": ("STRING", {"default": "", "tooltip":
+                                   "模型不在 ComfyUI 的 models 目录时填绝对路径；填了就优先用它。"}),
+            "文本编码器路径": ("STRING", {"default": "", "tooltip":
+                                        "文本编码器不在 models 目录时填绝对路径；填了就优先用它。"}),
+            "视频VAE路径": ("STRING", {"default": "", "tooltip":
+                                      "视频VAE 不在 models 目录时填绝对路径；填了就优先用它。"}),
+            "音频VAE路径": ("STRING", {"default": "", "tooltip":
+                                      "音频VAE 不在 models 目录时填绝对路径；填了就优先用它。"}),
+            # 新控件一律追加在最后，老工作流的 widgets_values 位置才不会错
+            "LoRA模式": (list(LORA_MODES), {
+                "tooltip": "LoRA栈里所有 LoRA 共用的挂法：分支 branch（推荐）；"
+                           "融合 fold 只有 INT8/BF16 基底能用。"}),
+            "回读帧数上限": ("INT", {"default": 0, "min": 0, "max": 100000, "step": 1, "tooltip":
+                                    "读回 ComfyUI 的画面最多多少帧。0 = 全部读回；内存紧时填小，"
+                                    "成片 mp4 仍完整保存。"}),
+        }
+        return {"required": required, "optional": optional}
 
     RETURN_TYPES = ("IMAGE", "AUDIO", "STRING")
     RETURN_NAMES = ("images", "audio", "mp4")
+    OUTPUT_TOOLTIPS = (
+        "成片画面：24 帧/秒的 IMAGE 批次，可接预览或 Create Video。",
+        "成片声音：AUDIO。",
+        "成片 mp4 的完整保存路径。",
+    )
     FUNCTION = "execute"
     CATEGORY = CATEGORY
+    DESCRIPTION = "文生视频 / 首尾帧 / 多模态参考 三合一：写提示词就能出带声音的视频。鼠标停在参数上 0.5 秒会显示中文说明。"
 
     def execute(self, 模式, 提示词, 宽, 高, 时长秒, 步数, 采样器, CFG, 种子,
                 显存预算, 内存上限MB, 声音, 模型, 文本编码器, 视频VAE, 音频VAE,
@@ -644,3 +721,119 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "DsaiH3TelaLoraLoader": "dsai H3 Tela LoRA 加载器 🐒",
     "DsaiH3TelaSampler": "dsai H3 Tela 采样器 🐒",
 }
+
+
+# ---------------------------------------------------------------------------
+# 空值兜底
+# 批处理工具（lumi batcher 之类）会把「没填的参数」写成空字符串再提交，ComfyUI 校验时
+# 发现空字符串不在下拉选项里（Value not in list），就把整张工作流拒掉。
+# 这里在校验之前，只把本插件三个节点的「空值」补成默认值：
+#   · 下拉框 / 数字框：None、空串、纯空白、批处理写的 none/null/undefined → 默认值
+#   · 单行文本框（路径）：同上 → 默认值；多行提示词：只有 None 才补
+#   · 连线型输入（图片/视频/音频/LoRA栈）：空值直接删掉，按没接线处理
+# 非空的非法值、别的节点、连线的值一律不动，让 ComfyUI 照常报清楚的错。
+# ---------------------------------------------------------------------------
+_EMPTY_WORDS = {"", "none", "null", "undefined", "nan"}
+
+
+def _is_blank(value) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in _EMPTY_WORDS
+    return False
+
+
+def _default_of(options: dict):
+    return options.get("default") if isinstance(options, dict) else None
+
+
+def sanitize_node_inputs(inputs: dict, spec: dict) -> list[str]:
+    """把 inputs 里的空值补成 spec（INPUT_TYPES 的结果）里的默认值。
+    原地修改 inputs，返回每处改动的说明（给日志用）。"""
+    changes = []
+    for section in ("required", "optional"):
+        for name, info in (spec.get(section) or {}).items():
+            if name not in inputs:
+                continue                      # 没传的键不补：参考输入本来就不该出现
+            value = inputs[name]
+            if isinstance(value, list):
+                continue                      # 连线输入：[节点号, 输出序号]
+            kind = info[0] if isinstance(info, (list, tuple)) and info else None
+            options = info[1] if isinstance(info, (list, tuple)) and len(info) > 1 else {}
+            if not isinstance(options, dict):
+                options = {}
+
+            if isinstance(kind, (list, tuple)):              # 下拉框
+                if not kind or not _is_blank(value):
+                    continue
+                replacement = _default_of(options)
+                if replacement not in kind:
+                    replacement = kind[0]
+                if replacement == value:
+                    continue                  # 下拉框里本来就有空选项（模型列表为空时）
+                inputs[name] = replacement
+                changes.append(f"「{name}」是空值 → 用默认「{replacement}」")
+            elif kind in ("INT", "FLOAT"):
+                if not _is_blank(value):
+                    continue
+                replacement = _default_of(options)
+                if replacement is None:
+                    continue
+                inputs[name] = replacement
+                changes.append(f"「{name}」是空值 → 用默认 {replacement}")
+            elif kind == "STRING":
+                blank = value is None or (not options.get("multiline") and _is_blank(value))
+                if not blank:
+                    continue
+                replacement = _default_of(options)
+                inputs[name] = "" if replacement is None else replacement
+                changes.append(f"「{name}」是空值 → 用默认「{inputs[name]}」")
+            elif _is_blank(value):                           # 连线型输入的空值
+                del inputs[name]
+                changes.append(f"「{name}」是空值 → 按没接线处理")
+    return changes
+
+
+def sanitize_prompt(json_data):
+    """on_prompt 钩子：校验前把本插件节点的空值补成默认值。必须原样返回 json_data。"""
+    try:
+        prompt = json_data.get("prompt") if isinstance(json_data, dict) else None
+        if not isinstance(prompt, dict):
+            return json_data
+        for node_id, node in prompt.items():
+            if not isinstance(node, dict):
+                continue
+            node_class = node.get("class_type")
+            if node_class not in NODE_CLASS_MAPPINGS:
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            for message in sanitize_node_inputs(inputs, NODE_CLASS_MAPPINGS[node_class].INPUT_TYPES()):
+                log(f"节点 {node_id}（{node_class}）：{message}")
+    except Exception as error:                # 兜底本身不能把提交搞崩
+        log(f"空值兜底没生效（不影响原来的报错）：{error}")
+    return json_data
+
+
+def _register_prompt_sanitizer() -> None:
+    """注册 on_prompt 钩子。任何一步失败都只记日志：绝不能因为兜底功能让节点加载不出来。"""
+    try:
+        from server import PromptServer
+        instance = getattr(PromptServer, "instance", None)
+        if instance is None:
+            return                           # 没有 ComfyUI 服务器（单测、单独导入）：跳过
+        handlers = getattr(instance, "on_prompt_handlers", None)
+        if handlers is None:
+            return
+        for handler in handlers:             # 模块被重新加载时函数是新的，按名字去重
+            if (getattr(handler, "__name__", "") == "sanitize_prompt"
+                    and getattr(handler, "__module__", "") == __name__):
+                return
+        instance.add_on_prompt_handler(sanitize_prompt)
+    except Exception as error:
+        log(f"空值兜底没能注册（不影响节点本身）：{error}")
+
+
+_register_prompt_sanitizer()

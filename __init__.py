@@ -1,9 +1,13 @@
 """comfyui-h3-Tela: MiniMax-H3 video generation inside ComfyUI, powered by tela."""
 
-from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+from . import nodes as _nodes
 from .runtime import ensure_runtime_async, find_executable, log, runtime_info
 
-__version__ = "0.1.3"
+# ComfyUI 加载器要的两个表：显式再导出一遍，入口一眼能看明白
+NODE_CLASS_MAPPINGS = _nodes.NODE_CLASS_MAPPINGS
+NODE_DISPLAY_NAME_MAPPINGS = _nodes.NODE_DISPLAY_NAME_MAPPINGS
+
+__version__ = "0.2.0"
 
 # 前端小脚本：参考图1 连上后自动长出图2…
 WEB_DIRECTORY = "./js"

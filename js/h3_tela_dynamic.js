@@ -1,6 +1,8 @@
 // comfyui-h3-Tela：
 //  1) 参考图 / 参考视频 / 参考音频：连上一个才长出下一个；
-//  2) 已弃用的旧控件（路径框、旧 LoRA 槽）填了才显示，空的不占地方。
+//  2) 已弃用的旧控件（路径框、旧 LoRA 槽）填了才显示，空的不占地方；
+//  3) 空值兜底：工作流或批处理工具把下拉框/数字框写成空值时，自动补回默认值；
+//  4) 多行提示词框是网页控件，ComfyUI 的悬停提示不画它，用浏览器自带的提示补上。
 import { app } from "../../scripts/app.js";
 
 const REFERENCE_INPUTS = [
@@ -10,6 +12,12 @@ const REFERENCE_INPUTS = [
 ];
 const LORA_NONE = "不挂 LoRA";
 const LORA_COUNT = 4;
+const SAMPLER = "DsaiH3TelaSampler";
+const NODE_NAMES = [SAMPLER, "DsaiH3TelaLoraLoader", "DsaiH3TelaRuntime"];
+// 批处理工具没填参数时可能写进来的「空值」
+const EMPTY_WORDS = ["", "none", "null", "undefined", "nan"];
+// 节点定义里的输入规格（required/optional），按节点名存一份
+const SPECS = {};
 
 function slotIndex(name, prefix) {
   if (!name.startsWith(prefix)) return 0;
@@ -43,9 +51,19 @@ function ensureReferenceInputs(node, removeExtras) {
 
 function hideWidget(widget, hidden) {
   if (!widget) return;
-  if (widget.__origComputeSize === undefined) widget.__origComputeSize = widget.computeSize;
-  if (hidden) widget.computeSize = () => [0, -4];
-  else if (widget.__origComputeSize) widget.computeSize = widget.__origComputeSize;
+  if (hidden) {
+    if (!widget.__h3Hidden) {
+      // 记住原来的实现；ComfyUI 很多控件本身没有 computeSize（undefined），
+      // 这种情况恢复时要删掉我们加的覆盖，不然会永远隐藏下去。
+      widget.__h3OrigComputeSize = widget.computeSize;
+      widget.__h3Hidden = true;
+    }
+    widget.computeSize = () => [0, -4];
+  } else if (widget.__h3Hidden) {
+    if (typeof widget.__h3OrigComputeSize === "function") widget.computeSize = widget.__h3OrigComputeSize;
+    else delete widget.computeSize;
+    widget.__h3Hidden = false;
+  }
 }
 
 function hasValue(widget) {
@@ -96,10 +114,92 @@ function refreshLegacyWidgets(node) {
   if (mode) hideWidget(mode, !anyLora);
 }
 
+function isBlank(value) {
+  if (value === null || value === undefined) return true;
+  return typeof value === "string" && EMPTY_WORDS.includes(value.trim().toLowerCase());
+}
+
+function optionsOf(info) {
+  const options = Array.isArray(info) ? info[1] : null;
+  return options && typeof options === "object" && !Array.isArray(options) ? options : {};
+}
+
+// 只补「空值」，非空的非法值不改：那种情况后端会报清楚的错（Value not in list）
+function normalizeBlankWidgets(node) {
+  const spec = SPECS[node.type];
+  if (!spec) return;
+  const widgets = node.widgets || [];
+  for (const section of ["required", "optional"]) {
+    const group = spec[section] || {};
+    for (const name of Object.keys(group)) {
+      const info = group[name];
+      if (!Array.isArray(info)) continue;
+      const widget = widgets.find((w) => w.name === name);
+      if (!widget) continue; // 连线型输入没有控件
+      const kind = info[0];
+      const options = optionsOf(info);
+      let replacement;
+      if (Array.isArray(kind)) {
+        if (!kind.length || !isBlank(widget.value)) continue;
+        replacement = kind.includes(options.default) ? options.default : kind[0];
+      } else if (kind === "INT" || kind === "FLOAT") {
+        const broken = typeof widget.value === "number" && !Number.isFinite(widget.value);
+        if (!isBlank(widget.value) && !broken) continue;
+        if (typeof options.default !== "number") continue;
+        replacement = options.default;
+      } else if (kind === "STRING") {
+        const empty = options.multiline ? widget.value == null : isBlank(widget.value);
+        if (!empty) continue;
+        replacement = options.default ?? "";
+      } else {
+        continue;
+      }
+      if (widget.value === replacement) continue;
+      widget.value = replacement;
+      try {
+        widget.callback?.(replacement);
+      } catch (error) {
+        console.warn("[comfyui-h3-Tela] widget callback:", error);
+      }
+    }
+  }
+}
+
+// ComfyUI 的悬停提示只画它自己画的控件，多行文本框是网页控件，得用浏览器自带的提示。
+// Vue 渲染器会自己画提示，这时不要 title，免得出现两个。
+function applyDomTooltips(node) {
+  if (window.LiteGraph?.vueNodesMode) return;
+  const spec = SPECS[node.type];
+  if (!spec) return;
+  for (const section of ["required", "optional"]) {
+    const group = spec[section] || {};
+    for (const name of Object.keys(group)) {
+      const text = optionsOf(group[name]).tooltip;
+      if (!text) continue;
+      const widget = (node.widgets || []).find((w) => w.name === name);
+      const element = widget?.element || widget?.inputEl;
+      if (!element || element.__h3Tooltip) continue;
+      element.__h3Tooltip = text;
+      element.title = text;
+      // 打字时别让提示盖住文字
+      element.addEventListener("focus", () => {
+        element.title = "";
+      });
+      element.addEventListener("blur", () => {
+        element.title = element.__h3Tooltip;
+      });
+    }
+  }
+}
+
 function refresh(node, removeExtras) {
   try {
-    ensureReferenceInputs(node, removeExtras);
-    refreshLegacyWidgets(node);
+    normalizeBlankWidgets(node);
+    if (node.type === SAMPLER) {
+      ensureReferenceInputs(node, removeExtras);
+      refreshLegacyWidgets(node);
+    }
+    applyDomTooltips(node);
     const size = node.computeSize ? node.computeSize() : null;
     if (size) node.setSize([Math.max(node.size[0], size[0]), size[1]]);
     node.setDirtyCanvas?.(true, true);
@@ -111,7 +211,8 @@ function refresh(node, removeExtras) {
 app.registerExtension({
   name: "dsai.h3.tela.dynamic",
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== "DsaiH3TelaSampler") return;
+    if (!NODE_NAMES.includes(nodeData.name)) return;
+    SPECS[nodeData.name] = nodeData.input;
 
     const onCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
@@ -126,6 +227,8 @@ app.registerExtension({
       setTimeout(() => refresh(this, false), 50);
       return result;
     };
+
+    if (nodeData.name !== SAMPLER) return;
 
     const onConnectionsChange = nodeType.prototype.onConnectionsChange;
     nodeType.prototype.onConnectionsChange = function () {

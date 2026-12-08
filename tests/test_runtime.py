@@ -397,6 +397,12 @@ class NodeExecuteTests(unittest.TestCase):
 
         def fake_run(args, log_path, progress=None, env=None):
             self.calls["args"] = list(args)
+            # 工作目录在 execute 结束时会被删掉，提示词内容在这里先读出来
+            if "--prompt" in args:
+                value = args[args.index("--prompt") + 1]
+                self.calls["prompt_arg"] = value
+                self.calls["prompt_text"] = (Path(value[1:]).read_text(encoding="utf-8")
+                                             if value.startswith("@") else value)
             self.calls["refs_exist"] = {a: Path(a).is_file() for a in args
                                         if a.lower().endswith((".mp4", ".wav", ".png"))}
             output = Path(args[args.index("-o") + 1])
@@ -452,6 +458,20 @@ class NodeExecuteTests(unittest.TestCase):
                     视频VAE="v.safetensors", 音频VAE="a.safetensors")
         args.update(kw)
         return self.nodes.DsaiH3TelaSampler().execute(**args)
+
+    def test_chinese_prompt_goes_through_a_utf8_file(self):
+        text = "一只鲜红的苹果放在白色木桌上，旁边有一把银色叉子"
+        self._run(提示词=text)
+        self.assertTrue(self.calls["prompt_arg"].startswith("@"),
+                        "提示词要走 @文件：Windows 命令行是 ANSI 编码，中文会变乱码")
+        self.assertEqual(self.calls["prompt_text"], text)
+        # 文件落在临时工作目录，不是 ComfyUI 的 output
+        self.assertNotIn("output", self.calls["prompt_arg"].lower())
+
+    def test_ascii_prompt_also_goes_through_the_file(self):
+        self._run(提示词="a cat")
+        self.assertTrue(self.calls["prompt_arg"].startswith("@"))
+        self.assertEqual(self.calls["prompt_text"], "a cat")
 
     def test_mp4_is_saved_into_output_dir(self):
         images, audio, mp4 = self._run()

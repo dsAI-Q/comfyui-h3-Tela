@@ -6,6 +6,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+import time
 import unittest
 import shutil
 import subprocess
@@ -254,6 +255,49 @@ class ReadMp4Tests(unittest.TestCase):
         finally:
             shutil.rmtree(work.name, ignore_errors=True)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "需要 ffmpeg")
+    def test_max_frames_progress_and_audio_length(self):
+        import torch
+
+        work = _scratch()
+        try:
+            clip = Path(work.name) / "clip.mp4"
+            subprocess.run([shutil.which("ffmpeg"), "-y", "-v", "error",
+                            "-f", "lavfi", "-i", "testsrc=size=64x48:rate=24",
+                            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                            "-frames:v", "30", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-shortest", str(clip)],
+                           check=True, creationflags=backend.CREATE_NO_WINDOW)
+            ticks = []
+            images, audio = backend.read_mp4(clip, max_frames=16, progress=lambda: ticks.append(1))
+            self.assertEqual(tuple(images.shape), (16, 48, 64, 3))
+            self.assertEqual(images.dtype, torch.float32)
+            self.assertGreaterEqual(float(images.min()), 0.0)
+            self.assertLessEqual(float(images.max()), 1.0)
+            self.assertEqual(len(ticks), 2, "每 8 帧回调一次")
+            self.assertAlmostEqual(audio["waveform"].shape[-1] / 44100, 16 / 24, delta=0.05)
+        finally:
+            shutil.rmtree(work.name, ignore_errors=True)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "需要 ffmpeg")
+    def test_full_read_keeps_every_frame(self):
+        work = _scratch()
+        try:
+            clip = Path(work.name) / "clip.mp4"
+            subprocess.run([shutil.which("ffmpeg"), "-y", "-v", "error", "-f", "lavfi",
+                            "-i", "testsrc=size=32x32:rate=24", "-frames:v", "23",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip)],
+                           check=True, creationflags=backend.CREATE_NO_WINDOW)
+            images, _audio = backend.read_mp4(clip)
+            self.assertEqual(tuple(images.shape), (23, 32, 32, 3))
+        finally:
+            shutil.rmtree(work.name, ignore_errors=True)
+
+    def test_missing_file_reports_the_path(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            backend.read_mp4(Path("definitely_missing.mp4"))
+        self.assertIn("definitely_missing.mp4", str(ctx.exception))
+
 class CheckpointRuleTests(unittest.TestCase):
     def test_image_checkpoint_rejected(self):
         with self.assertRaises(backend.TelaError):
@@ -309,6 +353,30 @@ class WindowTests(unittest.TestCase):
             backend.validate_window(1.0, 22, 22)    # 重叠不能等于窗宽
 
 
+class FakeVideo:
+    """够用的 VIDEO 替身：照着 comfy_api 的 VideoFromFile 写的那几个方法。"""
+
+    def __init__(self, source=None, trim=(0.0, 0.0), crop=None):
+        self.source = source
+        self.trim = trim
+        self.crop = crop
+        self.saved = None
+
+    def get_stream_source(self):
+        return self.source
+
+    def get_active_trim_window(self):
+        return self.trim
+
+    def get_active_crop_rect(self):
+        return self.crop
+
+    def save_to(self, path, *args, **kwargs):
+        self.saved = path
+        Path(path).write_bytes(b"stub-video")
+        return path
+
+
 class NodeExecuteTests(unittest.TestCase):
     """不碰显存，把 execute 整条路径跑一遍：重点盯「成片能不能存下来」这类收尾错误。"""
 
@@ -325,6 +393,8 @@ class NodeExecuteTests(unittest.TestCase):
 
         def fake_run(args, log_path, progress=None, env=None):
             self.calls["args"] = list(args)
+            self.calls["refs_exist"] = {a: Path(a).is_file() for a in args
+                                        if a.lower().endswith((".mp4", ".wav", ".png"))}
             output = Path(args[args.index("-o") + 1])
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(b"stub-mp4")
@@ -333,6 +403,12 @@ class NodeExecuteTests(unittest.TestCase):
             path = self.root / "temp"
             path.mkdir(parents=True, exist_ok=True)
             return path
+
+        def fake_read_mp4(path, max_frames=0, progress=None):
+            self.calls["read_max_frames"] = max_frames
+            return (__import__("numpy").zeros((2, 4, 4, 3), dtype="float32"),
+                    {"waveform": __import__("numpy").zeros((1, 2, 128), dtype="float32"),
+                     "sample_rate": 44100})
 
         patch(self.nodes, "_temp_root", fake_temp_root)
         def fake_output_root():
@@ -345,17 +421,19 @@ class NodeExecuteTests(unittest.TestCase):
         patch(self.nodes, "read_identity", lambda exe, timeout=15: ("9.9.9", 4))
         patch(self.nodes, "log", lambda *a, **k: None)
         patch(self.nodes, "_comfy_progress", lambda: None)
+        patch(time, "sleep", lambda seconds: None)
         patch(backend, "resolve_weight", lambda folder, chosen, override: Path(str(chosen)))
+        patch(backend, "resolve_lora", lambda name: Path(str(name)))
         patch(backend, "free_comfy_memory", lambda: None)
-        patch(backend, "plan_memory", lambda vram, ram: {"vram": "12gb", "env": {}})
+        patch(backend, "other_tela_processes", lambda: [])
+        patch(backend, "plan_memory", lambda vram, ram: {
+            "vram": "12gb", "env": {}, "gpu_free_mb": 12000, "gpu_total_mb": 16384,
+            "ram_total_mb": 32768, "ram_avail_mb": 24000, "ram_cap_mb": 20000})
         patch(backend, "describe_plan", lambda plan: "stub")
-        patch(backend, "cli_help", lambda exe, timeout=15: "render --checkpoint --guide")
+        patch(backend, "cli_help", lambda exe, timeout=15: "render --checkpoint --ref")
         patch(backend, "log", lambda *a, **k: None)
         patch(backend, "run_tela", fake_run)
-        patch(backend, "read_mp4", lambda path: (
-            __import__("numpy").zeros((2, 4, 4, 3), dtype="float32"),
-            {"waveform": __import__("numpy").zeros((1, 2, 128), dtype="float32"),
-             "sample_rate": 44100}))
+        patch(backend, "read_mp4", fake_read_mp4)
 
     def tearDown(self):
         for (target, name), value in self.old.items():
@@ -394,6 +472,450 @@ class NodeExecuteTests(unittest.TestCase):
             self.assertIn(f"LoRA{index}", required)
             self.assertIn(f"LoRA{index}强度", required)
             self.assertIn(f"LoRA{index}模式", required)
+
+    # ---------------------------------------------------------- 参考视频/音频（连线输入）
+
+    def _clip(self, name="clip.mp4"):
+        clip = self.root / name
+        clip.write_bytes(b"stub")
+        return clip
+
+    def _refs(self):
+        argv = self.calls["args"]
+        return [a for i, a in enumerate(argv) if i and argv[i - 1] == "--ref"]
+
+    def test_video_input_file_is_passed_as_ref(self):
+        clip = self._clip()
+        self._run(模式="多模态参考（Ref2VA）", 参考视频1=FakeVideo(source=str(clip)))
+        self.assertEqual(self._refs(), [str(clip)])
+
+    def test_trimmed_video_is_saved_first(self):
+        video = FakeVideo(source=str(self._clip()), trim=(1.0, 2.0))
+        self._run(模式="多模态参考（Ref2VA）", 参考视频1=video)
+        refs = self._refs()
+        self.assertEqual(len(refs), 1)
+        self.assertNotEqual(refs[0], video.source)
+        self.assertTrue(refs[0].endswith("video_1.mp4"))
+        self.assertTrue(self.calls["refs_exist"][refs[0]], "另存的参考视频必须真的在盘上")
+
+    def test_in_memory_video_is_saved_first(self):
+        video = FakeVideo(source=object())
+        self._run(模式="多模态参考（Ref2VA）", 参考视频1=video)
+        refs = self._refs()
+        self.assertTrue(refs[0].endswith("video_1.mp4"))
+        self.assertTrue(self.calls["refs_exist"][refs[0]])
+
+    def test_audio_input_is_written_to_wav(self):
+        import torch
+        audio = {"waveform": torch.zeros(1, 2, 4410), "sample_rate": 44100}
+        self._run(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3), 参考音频1=audio)
+        wavs = [ref for ref in self._refs() if ref.endswith(".wav")]
+        self.assertEqual(len(wavs), 1)
+        self.assertTrue(self.calls["refs_exist"][wavs[0]], "参考音频必须先落盘再传给 tela")
+
+    def test_three_videos_and_three_audios_keep_their_order(self):
+        clips = [self._clip(f"clip{index}.mp4") for index in (1, 2, 3)]
+        import torch
+        audio = {"waveform": torch.zeros(1, 2, 4410), "sample_rate": 44100}
+        self._run(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3),
+                  参考视频1=FakeVideo(source=str(clips[0])),
+                  参考视频2=FakeVideo(source=str(clips[1])),
+                  参考视频3=FakeVideo(source=str(clips[2])),
+                  参考音频1=audio, 参考音频2=audio, 参考音频3=audio)
+        refs = self._refs()
+        self.assertEqual(len(refs), 7)                       # 1 张图 + 3 段视频 + 3 条音频
+        self.assertTrue(refs[0].endswith("picture_1.png"))
+        self.assertEqual(refs[1:4], [str(c) for c in clips])
+        self.assertEqual([r for r in refs if r.endswith(".wav")], refs[4:])
+
+    def test_input_and_path_together_are_rejected(self):
+        clip = self._clip()
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run(模式="多模态参考（Ref2VA）", 参考视频1=FakeVideo(source=str(clip)),
+                      参考视频1路径=str(clip))
+        self.assertIn("参考视频1", str(ctx.exception))
+
+    def test_legacy_path_widget_still_works(self):
+        clip = self._clip()
+        self._run(模式="多模态参考（Ref2VA）", 参考视频1路径=str(clip))
+        self.assertEqual(self._refs(), [str(clip)])
+
+    def test_legacy_api_string_on_video_input(self):
+        clip = self._clip()
+        self._run(模式="多模态参考（Ref2VA）", 参考视频1=str(clip))
+        self.assertEqual(self._refs(), [str(clip)])
+
+    def test_missing_reference_video_reports_the_path(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run(模式="多模态参考（Ref2VA）", 参考视频1路径=str(self.root / "nope.mp4"))
+        self.assertIn("nope.mp4", str(ctx.exception))
+
+    def test_wrong_type_on_video_input_is_explained(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run(模式="多模态参考（Ref2VA）", 参考视频1={"not": "a video"})
+        self.assertIn("VIDEO", str(ctx.exception))
+
+    def test_wrong_type_on_audio_input_is_explained(self):
+        import torch
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3),
+                      参考音频1={"waveform": None})
+        self.assertIn("AUDIO", str(ctx.exception))
+
+    def test_string_on_audio_input_is_treated_as_a_legacy_path(self):
+        import torch
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3),
+                      参考音频1="song.wav")
+        self.assertIn("song.wav", str(ctx.exception))
+
+    def test_forced_audio_needs_exactly_one_video(self):
+        with self.assertRaises(backend.TelaError):
+            self._run(模式="多模态参考（Ref2VA）", 声音="沿用参考原声 forced")
+        clip = self._clip()
+        with self.assertRaises(backend.TelaError):
+            self._run(模式="多模态参考（Ref2VA）", 声音="沿用参考原声 forced",
+                      参考视频1=FakeVideo(source=str(clip)),
+                      参考视频2=FakeVideo(source=str(clip)))
+
+    def test_guide_shortens_output_only_on_old_engine(self):
+        clip = self._clip()
+        backend.video_frames = lambda path: 22
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --guide"
+        self._run(模式="多模态参考（Ref2VA）", 参考视频1路径=str(clip), 时长秒=3.04)
+        argv = self.calls["args"]
+        self.assertEqual(argv[argv.index("--guide") + 1], str(clip))
+        self.assertEqual(argv[argv.index("--frames") + 1], "22")
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref"
+        self._run(模式="多模态参考（Ref2VA）", 参考视频1路径=str(clip), 时长秒=3.04)
+        argv = self.calls["args"]
+        self.assertNotIn("--guide", argv)
+        self.assertEqual(argv[argv.index("--frames") + 1], "73")
+
+    # ---------------------------------------------------------- LoRA 栈
+
+    def test_lora_stack_reaches_the_command(self):
+        self._run(LoRA栈=[("x.safetensors", 0.8, 1.0), ("y.safetensors", 0.5, 1.0)])
+        argv = self.calls["args"]
+        specs = [a for i, a in enumerate(argv) if i and argv[i - 1] == "--lora"]
+        self.assertEqual(specs, ["x.safetensors:0.8:branch", "y.safetensors:0.5:branch"])
+
+    def test_stack_and_legacy_slots_are_merged(self):
+        self._run(LoRA1="a.safetensors",
+                  LoRA栈=[("a.safetensors", 0.8, 1.0), ("c.safetensors", 0.5, 1.0)])
+        argv = self.calls["args"]
+        specs = [a for i, a in enumerate(argv) if i and argv[i - 1] == "--lora"]
+        self.assertEqual(specs, ["a.safetensors:1:branch", "c.safetensors:0.5:branch"])
+
+    def test_stack_mode_is_used_for_stack_loras(self):
+        self._run(LoRA栈=[("x.safetensors", 1.0, 1.0)], LoRA模式="融合 fold（INT8/BF16 基底）")
+        argv = self.calls["args"]
+        specs = [a for i, a in enumerate(argv) if i and argv[i - 1] == "--lora"]
+        self.assertEqual(specs, ["x.safetensors:1:fold"])
+
+    def test_stack_fold_on_quantized_base_is_rejected(self):
+        with self.assertRaises(backend.TelaError):
+            self._run(模型="minimax-h3-ref2va-int4.safetensors",
+                      LoRA栈=[("x.safetensors", 1.0, 1.0)],
+                      LoRA模式="融合 fold（INT8/BF16 基底）")
+
+    def test_legacy_ref_mode_is_rejected_with_a_clear_message(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run(LoRA1="a.safetensors", LoRA1模式="参考 ref")
+        self.assertIn("LoRA1", str(ctx.exception))
+
+    def test_bad_lora_stack_type_is_rejected(self):
+        with self.assertRaises(backend.TelaError):
+            self._run(LoRA栈=42)
+
+    # ---------------------------------------------------------- 开跑前预检
+
+    def test_long_video_is_blocked_before_rendering(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run(宽=1920, 高=1080, 时长秒=60.0)
+        self.assertIn("回读帧数上限", str(ctx.exception))
+        self.assertNotIn("args", self.calls, "预检没过就不该起 tela")
+
+    def test_readback_limit_lets_a_long_video_run(self):
+        self._run(宽=1920, 高=1080, 时长秒=60.0, 回读帧数上限=100)
+        self.assertIn("args", self.calls)
+        self.assertEqual(self.calls["read_max_frames"], 100)
+
+    def test_low_free_vram_blocks_before_rendering(self):
+        backend.plan_memory = lambda vram, ram: {
+            "vram": "6gb", "env": {}, "gpu_free_mb": 4000, "gpu_total_mb": 16384,
+            "ram_total_mb": 32768, "ram_avail_mb": 24000, "ram_cap_mb": 20000}
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run()
+        self.assertIn("显存", str(ctx.exception))
+        self.assertNotIn("args", self.calls)
+
+    def test_unknown_vram_does_not_block(self):
+        backend.plan_memory = lambda vram, ram: {
+            "vram": "6gb", "env": {}, "gpu_free_mb": 0, "gpu_total_mb": 0,
+            "ram_total_mb": 32768, "ram_avail_mb": 24000, "ram_cap_mb": 20000}
+        self._run()
+        self.assertIn("args", self.calls)
+
+    def test_leftover_tela_process_is_reported_but_not_fatal(self):
+        backend.other_tela_processes = lambda: ["1234", "5678"]
+        lines = []
+        self.nodes.log = lambda *a, **k: lines.append(" ".join(str(x) for x in a))
+        self._run()
+        self.assertTrue(any("没退干净" in line for line in lines), lines)
+        self.assertIn("args", self.calls)
+
+    def test_failed_readback_still_keeps_the_render(self):
+        def boom(path, max_frames=0, progress=None):
+            raise backend.TelaError("内存不够读回成片")
+
+        backend.read_mp4 = boom
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run()
+        self.assertIn("成片已经保存", str(ctx.exception))
+        self.assertEqual(len(list((self.root / "output").glob("h3_tela_*.mp4"))), 1)
+
+    def test_output_is_never_overwritten(self):
+        self._run()
+        self._run()
+        self.assertEqual(len(list((self.root / "output").glob("h3_tela_*.mp4"))), 2)
+
+    # ---------------------------------------------------------- 控件顺序（老工作流按位置存值）
+
+    def test_widget_order_is_backward_compatible(self):
+        spec = self.nodes.DsaiH3TelaSampler.INPUT_TYPES()
+        self.assertEqual(list(spec["required"]), [
+            "模式", "提示词", "宽", "高", "时长秒", "步数", "采样器", "CFG", "显存预算", "内存上限MB",
+            "声音", "模型", "文本编码器", "视频VAE", "音频VAE",
+            "LoRA1", "LoRA1强度", "LoRA1模式", "LoRA2", "LoRA2强度", "LoRA2模式",
+            "LoRA3", "LoRA3强度", "LoRA3模式", "LoRA4", "LoRA4强度", "LoRA4模式",
+            "窗口帧数", "重叠帧数", "窗口混合", "窗口锚点", "种子"])
+        optional = spec["optional"]
+
+        def is_widget(cfg):
+            kind = cfg[0]
+            return isinstance(kind, list) or kind in ("STRING", "INT", "FLOAT", "BOOLEAN")
+
+        widgets = [name for name, cfg in optional.items() if is_widget(cfg)]
+        self.assertEqual(widgets, [
+            "参考视频1路径", "参考视频2路径", "参考视频3路径",
+            "参考音频1路径", "参考音频2路径", "参考音频3路径",
+            "模型路径", "文本编码器路径", "视频VAE路径", "音频VAE路径",
+            "LoRA模式", "回读帧数上限"])
+        self.assertEqual(len(widgets) + len(spec["required"]), 44)
+        self.assertEqual(optional["参考视频1"][0], "VIDEO")
+        self.assertEqual(optional["参考音频1"][0], "AUDIO")
+        self.assertEqual(optional["LoRA栈"][0], "LORA_STACK")
+        for index in range(1, 10):
+            self.assertEqual(optional[f"参考图{index}"][0], "IMAGE")
+        self.assertNotIn("参考 ref", list(self.nodes.LORA_MODES))
+
+
+class LoraLoaderTests(unittest.TestCase):
+    def setUp(self):
+        self.nodes = sys.modules["dsai_h3_tela.nodes"]
+        self.old_resolve = backend.resolve_lora
+        self.old_log = backend.log
+        backend.resolve_lora = lambda name: Path(str(name))
+        backend.log = lambda *a, **k: None
+
+    def tearDown(self):
+        backend.resolve_lora = self.old_resolve
+        backend.log = self.old_log
+
+    def test_outputs_standard_triples(self):
+        (stack,) = self.nodes.DsaiH3TelaLoraLoader().execute(LoRA="x.safetensors", 强度=0.8)
+        self.assertEqual(stack, [("x.safetensors", 0.8, 0.8)])
+
+    def test_chaining_keeps_the_previous_stack(self):
+        (stack,) = self.nodes.DsaiH3TelaLoraLoader().execute(
+            LoRA="y.safetensors", 强度=0.5, LoRA栈=[("x.safetensors", 0.8, 0.8)])
+        self.assertEqual(stack, [("x.safetensors", 0.8, 0.8), ("y.safetensors", 0.5, 0.5)])
+
+    def test_none_only_passes_the_incoming_stack_through(self):
+        (stack,) = self.nodes.DsaiH3TelaLoraLoader().execute(
+            LoRA="不挂 LoRA", LoRA栈=[("x.safetensors", 1.0, 1.0)])
+        self.assertEqual(stack, [("x.safetensors", 1.0, 1.0)])
+
+    def test_missing_file_is_reported_at_the_loader(self):
+        def boom(name):
+            raise backend.TelaError(f"LoRA {name} not found in models/loras.")
+
+        backend.resolve_lora = boom
+        with self.assertRaises(backend.TelaError):
+            self.nodes.DsaiH3TelaLoraLoader().execute(LoRA="gone.safetensors")
+
+    def test_node_ids_do_not_change(self):
+        mappings = self.nodes.NODE_CLASS_MAPPINGS
+        self.assertEqual(mappings["DsaiH3TelaSampler"], self.nodes.DsaiH3TelaSampler)
+        self.assertEqual(mappings["DsaiH3TelaRuntime"], self.nodes.DsaiH3TelaRuntime)
+        self.assertEqual(mappings["DsaiH3TelaLoraLoader"], self.nodes.DsaiH3TelaLoraLoader)
+
+
+class LoraStackFormatTests(unittest.TestCase):
+    def test_standard_triples(self):
+        self.assertEqual(backend.lora_stack_items([("a", 0.8, 1.0), ("b", 0.5, 0.5)]),
+                         [("a", 0.8, 1.0), ("b", 0.5, 0.5)])
+
+    def test_dict_records(self):
+        self.assertEqual(
+            backend.lora_stack_items([{"lora": "a", "strength_model": 0.7, "clip_strength": 0.3}]),
+            [("a", 0.7, 0.3)])
+
+    def test_single_record_without_a_list(self):
+        self.assertEqual(backend.lora_stack_items(("a", 0.8, 1.0)), [("a", 0.8, 1.0)])
+        self.assertEqual(backend.lora_stack_items({"lora": "a", "strength": 0.8}), [("a", 0.8, 0.8)])
+
+    def test_bare_names_default_to_full_strength(self):
+        self.assertEqual(backend.lora_stack_items(["a", "b"]), [("a", 1.0, 1.0), ("b", 1.0, 1.0)])
+
+    def test_empty_stacks(self):
+        for empty in (None, [], (), (None,), [None], [{"lora": None}]):
+            self.assertEqual(backend.lora_stack_items(empty), [])
+
+    def test_placeholders_are_skipped(self):
+        self.assertEqual(backend.lora_stack_items([("a", 1.0, 1.0), None, ("none", 1.0, 1.0)]),
+                         [("a", 1.0, 1.0)])
+
+    def test_numeric_strings_are_accepted(self):
+        self.assertEqual(backend.lora_stack_items([("a", "0.8", "1.0")]), [("a", 0.8, 1.0)])
+
+    def test_wrong_type_is_rejected(self):
+        for bad in (42, "a.safetensors", object()):
+            with self.assertRaises(backend.TelaError):
+                backend.lora_stack_items(bad)
+
+    def test_bad_strength_is_rejected(self):
+        with self.assertRaises(backend.TelaError):
+            backend.lora_stack_items([("a", "strong", 1.0)])
+
+
+class ForcedAudioTests(unittest.TestCase):
+    def test_needs_exactly_one_video(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_forced_audio([], [])
+        with self.assertRaises(backend.TelaError):
+            backend.validate_forced_audio([Path("a.mp4"), Path("b.mp4")], [])
+
+    def test_rejects_separate_audio(self):
+        with self.assertRaises(backend.TelaError):
+            backend.validate_forced_audio([Path("a.mp4")], [Path("x.wav")])
+
+    def test_rejects_silent_video(self):
+        old = backend.video_has_audio
+        backend.video_has_audio = lambda path: False
+        try:
+            with self.assertRaises(backend.TelaError):
+                backend.validate_forced_audio([Path("a.mp4")], [])
+        finally:
+            backend.video_has_audio = old
+
+    def test_accepts_one_video_with_sound(self):
+        old = backend.video_has_audio
+        backend.video_has_audio = lambda path: True
+        try:
+            backend.validate_forced_audio([Path("a.mp4")], [])
+        finally:
+            backend.video_has_audio = old
+
+
+class ReadbackBudgetTests(unittest.TestCase):
+    def test_memory_estimate(self):
+        self.assertEqual(backend.readback_memory_mb(832, 480, 73),
+                         int(73 * 832 * 480 * 3 * 4 / 1024 / 1024))
+        self.assertEqual(backend.readback_memory_mb(832, 480, 0), 0)
+
+    def test_budget_is_a_share_of_total_ram(self):
+        self.assertEqual(backend.readback_budget_mb({"ram_total_mb": 32768}), int(32768 * 0.45))
+        self.assertEqual(backend.readback_budget_mb({}), 12288)
+
+
+class HelpCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = _scratch()
+        self.root = Path(self.tmp.name)
+        self.calls = 0
+        self.old = backend.cli_help
+        backend._HELP_CACHE.clear()
+
+        def counting(exe, timeout=15):
+            self.calls += 1
+            return "render --checkpoint --guide"
+
+        backend.cli_help = counting
+
+    def tearDown(self):
+        backend.cli_help = self.old
+        backend._HELP_CACHE.clear()
+        shutil.rmtree(self.tmp.name, ignore_errors=True)
+
+    def test_help_is_cached_per_executable(self):
+        exe = self.root / "tela.exe"
+        exe.write_bytes(b"stub")
+        self.assertEqual(backend.cached_help(exe), "render --checkpoint --guide")
+        self.assertEqual(backend.cached_help(exe), "render --checkpoint --guide")
+        self.assertEqual(self.calls, 1)
+        exe.write_bytes(b"stub2")              # 文件变了要重新问
+        backend.cached_help(exe)
+        self.assertEqual(self.calls, 2)
+
+    def test_uses_guide_only_for_a_single_video(self):
+        exe = self.root / "tela.exe"
+        exe.write_bytes(b"stub")
+        self.assertTrue(backend.uses_guide(exe, [Path("a.mp4")]))
+        self.assertFalse(backend.uses_guide(exe, []))
+        self.assertFalse(backend.uses_guide(exe, [Path("a.mp4"), Path("b.mp4")]))
+
+    def test_engine_without_guide_never_converges(self):
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref"
+        exe = self.root / "tela2.exe"
+        exe.write_bytes(b"stub")
+        self.assertFalse(backend.uses_guide(exe, [Path("a.mp4")]))
+
+
+class SaveImageTests(unittest.TestCase):
+    def setUp(self):
+        self.nodes = sys.modules["dsai_h3_tela.nodes"]
+        self.tmp = _scratch()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp.name, ignore_errors=True)
+
+    def _saved(self, image, name):
+        import numpy as np
+        from PIL import Image
+        path = self.nodes._save_image(image, self.root / name, "测试图")
+        return np.asarray(Image.open(path))
+
+    def test_batch_uses_the_first_frame(self):
+        import torch
+        batch = torch.zeros(2, 4, 4, 3)
+        batch[0, 0, 0] = 1.0
+        array = self._saved(batch, "a.png")
+        self.assertEqual(array.shape, (4, 4, 3))
+        self.assertTrue((array[0, 0] == 255).all())
+
+    def test_single_channel_and_alpha(self):
+        import torch
+        array = self._saved(torch.full((4, 4, 1), 0.5), "b.png")
+        self.assertEqual(array.shape, (4, 4, 3))
+        rgba = torch.zeros(4, 4, 4)
+        rgba[..., 3] = 1.0
+        array = self._saved(rgba, "c.png")
+        self.assertEqual(array.shape, (4, 4, 3))
+
+    def test_out_of_range_values_are_clipped(self):
+        import torch
+        array = self._saved(torch.tensor([[[-1.0, 0.5, 2.0]]]), "d.png")
+        self.assertEqual(int(array[0, 0, 0]), 0)
+        self.assertIn(int(array[0, 0, 1]), (127, 128))
+        self.assertEqual(int(array[0, 0, 2]), 255)
+
+    def test_bad_shape_is_rejected(self):
+        import torch
+        with self.assertRaises(backend.TelaError):
+            self.nodes._save_image(torch.zeros(4, 4, 5), self.root / "e.png", "测试图")
 
 
 if __name__ == "__main__":

@@ -112,6 +112,8 @@ class InstallTests(unittest.TestCase):
         self.old_active = runtime.ACTIVE_FILE
         runtime.RUNTIME_DIR = root / ".runtime"
         runtime.ACTIVE_FILE = runtime.RUNTIME_DIR / "active.json"
+        # 环境变量优先于 .runtime，机器上若已设 TELA_EXECUTABLE 就不走安装流程了，这里先摘掉
+        self.old_env = runtime.os.environ.pop("TELA_EXECUTABLE", None)
         self.old_identity = runtime.read_identity
         runtime.read_identity = lambda path, timeout=15: ("9.9.9", 2)
         self.old_url = runtime.latest_url
@@ -122,6 +124,8 @@ class InstallTests(unittest.TestCase):
         runtime.ACTIVE_FILE = self.old_active
         runtime.read_identity = self.old_identity
         runtime.latest_url = self.old_url
+        if self.old_env is not None:
+            runtime.os.environ["TELA_EXECUTABLE"] = self.old_env
         shutil.rmtree(self.tmp.name, ignore_errors=True)
 
     def test_install_activates_runtime(self):
@@ -916,6 +920,137 @@ class SaveImageTests(unittest.TestCase):
         import torch
         with self.assertRaises(backend.TelaError):
             self.nodes._save_image(torch.zeros(4, 4, 5), self.root / "e.png", "测试图")
+
+
+class TooltipTests(unittest.TestCase):
+    """每个输入都要有一句中文悬停注释（鼠标停在参数上 0.5 秒后显示）。"""
+
+    def setUp(self):
+        self.nodes = sys.modules["dsai_h3_tela.nodes"]
+
+    @staticmethod
+    def _tooltip(info):
+        if len(info) > 1 and isinstance(info[1], dict):
+            return info[1].get("tooltip")
+        return None
+
+    def test_every_input_has_a_short_chinese_tooltip(self):
+        for node_name, cls in self.nodes.NODE_CLASS_MAPPINGS.items():
+            spec = cls.INPUT_TYPES()
+            for section in ("required", "optional"):
+                for input_name, info in (spec.get(section) or {}).items():
+                    text = self._tooltip(info)
+                    self.assertTrue(text, f"{node_name}.{input_name} 缺 tooltip")
+                    self.assertRegex(text, r"[\u4e00-\u9fff]", f"{node_name}.{input_name} 不是中文")
+                    self.assertLessEqual(len(text), 80, f"{node_name}.{input_name} 的 tooltip 太长")
+
+    def test_node_and_output_tooltips(self):
+        for node_name, cls in self.nodes.NODE_CLASS_MAPPINGS.items():
+            tips = getattr(cls, "OUTPUT_TOOLTIPS", ())
+            self.assertEqual(len(tips), len(cls.RETURN_TYPES), node_name)
+            self.assertTrue(all(tips), node_name)
+            self.assertTrue(getattr(cls, "DESCRIPTION", ""), node_name)
+
+    def test_widget_order_survives_the_tooltips(self):
+        required = list(self.nodes.DsaiH3TelaSampler.INPUT_TYPES()["required"])
+        self.assertEqual(required[-1], "种子")
+        self.assertEqual(len(required), 32)
+
+
+class BlankValueTests(unittest.TestCase):
+    """批处理工具把没填的参数写成空值时，校验前补回默认值（Value not in list 的兜底）。"""
+
+    def setUp(self):
+        self.nodes = sys.modules["dsai_h3_tela.nodes"]
+        self.spec = self.nodes.DsaiH3TelaSampler.INPUT_TYPES()
+
+    def _clean(self, inputs):
+        return inputs, self.nodes.sanitize_node_inputs(inputs, self.spec)
+
+    def test_blank_combo_falls_back_to_the_default(self):
+        for blank in (None, "", "   ", "None", "null", "undefined"):
+            inputs, changes = self._clean({"LoRA3模式": blank, "LoRA4模式": blank})
+            self.assertEqual(inputs["LoRA3模式"], "分支 branch（推荐）", blank)
+            self.assertEqual(inputs["LoRA4模式"], "分支 branch（推荐）", blank)
+            self.assertEqual(len(changes), 2)
+
+    def test_blank_combo_without_default_uses_the_first_option(self):
+        inputs, _ = self._clean({"LoRA3": ""})
+        self.assertEqual(inputs["LoRA3"], self.nodes.LORA_NONE)
+
+    def test_blank_numbers_fall_back_to_the_default(self):
+        inputs, _ = self._clean({"步数": "", "CFG": None, "种子": "  ", "窗口帧数": "None"})
+        self.assertEqual(inputs, {"步数": 5, "CFG": 1.0, "种子": -1, "窗口帧数": 0})
+
+    def test_blank_single_line_text_falls_back_to_the_default(self):
+        inputs, _ = self._clean({"模型路径": None, "参考视频1路径": "None"})
+        self.assertEqual(inputs, {"模型路径": "", "参考视频1路径": ""})
+
+    def test_multiline_prompt_only_treats_none_as_empty(self):
+        inputs, _ = self._clean({"提示词": "none"})       # 用户真写了 none 就不动
+        self.assertEqual(inputs["提示词"], "none")
+        inputs, _ = self._clean({"提示词": None})
+        self.assertEqual(inputs["提示词"], "")
+
+    def test_blank_link_input_is_dropped(self):
+        inputs, _ = self._clean({"参考图1": "", "参考视频1": None, "LoRA栈": ""})
+        self.assertEqual(inputs, {})
+
+    def test_links_and_valid_values_are_untouched(self):
+        original = {"参考图1": ["3", 0], "LoRA1": "不挂 LoRA", "步数": 12, "CFG": 2.5,
+                    "模型": "c.safetensors", "提示词": "a cat", "种子": 0}
+        inputs, changes = self._clean(dict(original))
+        self.assertEqual(inputs, original)
+        self.assertEqual(changes, [])
+
+    def test_non_blank_invalid_values_are_left_for_comfyui(self):
+        original = {"LoRA3模式": "融合 fold", "步数": "abc"}
+        inputs, changes = self._clean(dict(original))
+        self.assertEqual(inputs, original)
+        self.assertEqual(changes, [])
+
+    def test_missing_keys_are_not_added(self):
+        inputs, changes = self._clean({})
+        self.assertEqual(inputs, {})
+        self.assertEqual(changes, [])
+
+    def test_prompt_hook_only_touches_this_plugin(self):
+        prompt = {
+            "6": {"class_type": "DsaiH3TelaSampler",
+                  "inputs": {"LoRA3模式": "", "LoRA4模式": "", "步数": 5}},
+            "7": {"class_type": "SomeOtherNode", "inputs": {"LoRA3模式": ""}},
+        }
+        data = {"prompt": prompt, "client_id": "x"}
+        result = self.nodes.sanitize_prompt(data)
+        self.assertIs(result, data)
+        self.assertEqual(prompt["6"]["inputs"]["LoRA3模式"], "分支 branch（推荐）")
+        self.assertEqual(prompt["6"]["inputs"]["LoRA4模式"], "分支 branch（推荐）")
+        self.assertEqual(prompt["6"]["inputs"]["步数"], 5)
+        self.assertEqual(prompt["7"]["inputs"]["LoRA3模式"], "")
+
+    def test_prompt_hook_survives_garbage(self):
+        for data in (None, {}, {"prompt": None}, {"prompt": {"6": None}},
+                     {"prompt": {"6": {"inputs": None}}}, {"prompt": {"6": {"class_type": 7}}}):
+            self.assertIs(self.nodes.sanitize_prompt(data), data)
+
+    def test_hook_is_registered_once(self):
+        import types
+
+        handlers = []
+        fake = types.SimpleNamespace(instance=types.SimpleNamespace(
+            on_prompt_handlers=handlers, add_on_prompt_handler=handlers.append))
+        old = sys.modules.get("server")
+        sys.modules["server"] = types.SimpleNamespace(PromptServer=fake)
+        try:
+            self.nodes._register_prompt_sanitizer()
+            self.nodes._register_prompt_sanitizer()
+        finally:
+            if old is None:
+                del sys.modules["server"]
+            else:
+                sys.modules["server"] = old
+        self.assertEqual(len(handlers), 1)
+        self.assertIs(handlers[0], self.nodes.sanitize_prompt)
 
 
 if __name__ == "__main__":

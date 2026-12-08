@@ -1073,5 +1073,15 @@ class BlankValueTests(unittest.TestCase):
         self.assertIs(handlers[0], self.nodes.sanitize_prompt)
 
 
+class VramChoiceTests(unittest.TestCase):
+    def test_six_gb_choice_is_offered(self):
+        nodes = sys.modules["dsai_h3_tela.nodes"]
+        self.assertEqual(nodes.VRAM_BUDGETS["6GB"], "6gb")
+        options = nodes.DsaiH3TelaSampler.INPUT_TYPES()["required"]["显存预算"][0]
+        self.assertIn("6GB", options)
+        self.assertEqual(options[options.index("6GB") + 1], "8GB", "6GB 排在 8GB 前面")
+        self.assertEqual(options[0], "自动（按空闲显存算）", "自动仍在第一项，老工作流不受影响")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

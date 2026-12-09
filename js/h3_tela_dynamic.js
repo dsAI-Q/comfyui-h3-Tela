@@ -213,17 +213,17 @@ function clampPromptWidget(node) {
 }
 
 function contentHeight(node) {
-  let height = (window.LiteGraph?.NODE_TITLE_HEIGHT ?? 30) + 20 * ((node.inputs || []).length);
+  // 别自己算行数（node.inputs 里混着一堆「控件型输入」，会算出一大块空白），
+  // 直接看上一帧画出来的位置：最后一个控件底边 + 一点余量。
+  // 提示词框高度是固定的，所以行位置不会随节点高度变——量一次就稳定。
+  let bottom = 0;
   for (const widget of node.widgets || []) {
     if (widget.__h3Hidden) continue;
-    if (widget.element || widget.inputEl) {
-      height += PROMPT_HEIGHT;
-      continue;
+    if (typeof widget.last_y === "number" && widget.last_y > 0) {
+      bottom = Math.max(bottom, widget.last_y + 24);
     }
-    const size = widget.computeSize ? widget.computeSize(node.size[0]) : null;
-    height += size ? Math.max(0, size[1]) : 24;
   }
-  return Math.ceil(height + 16);
+  return bottom > 0 ? Math.ceil(bottom + 12) : 0;
 }
 
 // 「分段数量 = 1（不分段）」时，重叠帧/混合/锚点根本不会传给 tela（分窗由引擎决定），
@@ -256,8 +256,8 @@ function refresh(node, removeExtras) {
     applyDomTooltips(node);
     clampPromptWidget(node);
     const height = contentHeight(node);
-    if (Math.abs((node.size?.[1] ?? 0) - height) > 8) {
-      node.setSize([Math.max(node.size[0], window.LiteGraph?.NODE_WIDTH ?? 210), height]);
+    if (height > 0 && Math.abs((node.size?.[1] ?? 0) - height) > 8) {
+      node.setSize([node.size[0], height]);
     }
     node.setDirtyCanvas?.(true, true);
   } catch (error) {

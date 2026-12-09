@@ -192,6 +192,40 @@ function applyDomTooltips(node) {
   }
 }
 
+// 多行提示词是网页控件，ComfyUI 会让它吃掉节点剩余的竖直空间，
+// 结果就是节点越拉越高、最后几行控件被挤到节点外面（点不到）。
+// 这里把提示词框高度固定住，再按所有控件累加算出节点该有多高。
+const PROMPT_HEIGHT = 140;
+
+function clampPromptWidget(node) {
+  const widget = (node.widgets || []).find((w) => w.name === "提示词");
+  if (!widget) return;
+  const element = widget.element || widget.inputEl;
+  if (element) {
+    const want = PROMPT_HEIGHT + "px";
+    if (element.style.height !== want) {
+      element.style.height = want;
+      element.style.minHeight = want;
+      element.style.maxHeight = want;
+    }
+  }
+  widget.computeSize = () => [node.size[0], PROMPT_HEIGHT];
+}
+
+function contentHeight(node) {
+  let height = (window.LiteGraph?.NODE_TITLE_HEIGHT ?? 30) + 20 * ((node.inputs || []).length);
+  for (const widget of node.widgets || []) {
+    if (widget.__h3Hidden) continue;
+    if (widget.element || widget.inputEl) {
+      height += PROMPT_HEIGHT;
+      continue;
+    }
+    const size = widget.computeSize ? widget.computeSize(node.size[0]) : null;
+    height += size ? Math.max(0, size[1]) : 24;
+  }
+  return Math.ceil(height + 16);
+}
+
 // 「分段数量 = 1（不分段）」时，重叠帧/混合/锚点根本不会传给 tela（分窗由引擎决定），
 // 还摆着能填会误导人。这里直接置灰（ComfyUI 会把 disabled 的控件画成半透明、也点不到）。
 function applyWindowWidgets(node) {
@@ -220,8 +254,11 @@ function refresh(node, removeExtras) {
       applyWindowWidgets(node);
     }
     applyDomTooltips(node);
-    const size = node.computeSize ? node.computeSize() : null;
-    if (size) node.setSize([Math.max(node.size[0], size[0]), size[1]]);
+    clampPromptWidget(node);
+    const height = contentHeight(node);
+    if (Math.abs((node.size?.[1] ?? 0) - height) > 8) {
+      node.setSize([Math.max(node.size[0], window.LiteGraph?.NODE_WIDTH ?? 210), height]);
+    }
     node.setDirtyCanvas?.(true, true);
   } catch (error) {
     console.warn("[comfyui-h3-Tela] dynamic inputs:", error);
@@ -245,6 +282,13 @@ app.registerExtension({
     nodeType.prototype.onConfigure = function () {
       const result = onConfigure?.apply(this, arguments);
       setTimeout(() => refresh(this, false), 50);
+      return result;
+    };
+
+    const onResize = nodeType.prototype.onResize;
+    nodeType.prototype.onResize = function () {
+      const result = onResize?.apply(this, arguments);
+      if (nodeData.name === SAMPLER) setTimeout(() => clampPromptWidget(this), 0);
       return result;
     };
 

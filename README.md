@@ -29,7 +29,22 @@ python install.py
 | **dsai H3 Tela LoRA 加载器 🐒** | 一次挂一个 LoRA，输出标准 LoRA 栈；几个加载器串起来就是多 LoRA |
 | **dsai H3 Tela 采样器 🐒** | 一个节点覆盖 文生视频（T2VA）/ 首尾帧（FL2VA）/ 多模态参考（Ref2VA），参数全部中文 |
 
-采样节点输出 `images`（24 fps 的 IMAGE 批次）、`audio`（AUDIO）和 `mp4`（成片路径）。接 ComfyUI 自带的 **Create Video**（24 fps）→ **SaveVideo** 就能存片。
+采样节点输出 `images`（24 fps 的 IMAGE 批次）、`audio`（AUDIO）、`mp4`（成片路径）和 `video_latent`（H3 视频潜空间）。接 ComfyUI 自带的 **Create Video**（24 fps）→ **SaveVideo** 就能存片。
+
+### 潜空间接力（video_latent / H3 Latent）
+
+- **输出 `video_latent`**：真正的 H3 视频潜空间 `[1, 24, T, H, W]`（T 是 5×n+2），可以接去放大、二采，或者别的认 H3 latent 的节点。
+- **输入 `H3 Latent`**：把上一个节点出的潜空间接回来，按「潜空间降噪」（默认 0.5）在它上面继续采样。接了它以后，**宽/高/时长以 latent 为准**（日志里会写明这次按多少帧、多少像素跑）。
+- 「潜空间降噪」只有在接了 `H3 Latent` 时才生效；1.0 等于把接进来的画全丢掉，会被拦下。
+
+为了让 `video_latent` 是真的，插件现在**直接调引擎自带的原生接口**（`.runtime/*/bin/h3.dll`），不再是启动 `tela.exe` 子进程：
+一次渲染同时拿到画面、声音和潜空间，也省掉了「先写 mp4 再解码回来」那一趟。
+同 seed、同参数的对照实测：原生接口的画面和 CLI 逐像素一致（最大差异 0.0000），封出的 mp4 也一样。
+想退回老链路（比如排查问题）就设环境变量 `H3_TELA_CLI=1`。
+
+接收 `H3 Latent` 需要引擎支持「潜空间当画布」（`read_latent_canvas`）。**目前所有 tela 正式版都还不支持**：
+0.5.18 会把 latent 当视频丢给 ffmpeg，直接报 `Invalid data found`；这个能力已经在 tela 的 main 分支里，等上游发版即可。
+插件的这段代码已经就绪并带明确提示：引擎更新后同一个节点直接可用，工作流不用改；在那之前，想接着画请用「首帧 / 参考图」。
 
 ### 每个参数都有中文注释
 

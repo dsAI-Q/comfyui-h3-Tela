@@ -1084,30 +1084,36 @@ class VramChoiceTests(unittest.TestCase):
 
 
 class MemoryPlanTests(unittest.TestCase):
-    """自动显存预算：给的是「空闲 − 2 GB」的精确值，不再向下取整到档。"""
+    """自动显存预算：总显存的 85%，但不吃掉最后 1 GB。"""
 
-    def _plan(self, free_mb, choice="auto"):
+    def _plan(self, free_mb, choice="auto", total_mb=16384):
         old_gpu, old_sys = backend.gpu_memory_mb, backend.system_memory_mb
-        backend.gpu_memory_mb = lambda: (16384, free_mb)
+        backend.gpu_memory_mb = lambda: (total_mb, free_mb)
         backend.system_memory_mb = lambda: (48256, 33000)
         try:
             return backend.plan_memory(choice, 0)
         finally:
             backend.gpu_memory_mb, backend.system_memory_mb = old_gpu, old_sys
 
-    def test_auto_is_exact_not_a_tier(self):
-        plan = self._plan(13721)          # 13.4 GB 空闲
-        # 13721 - 2048 = 11673 → 向下取 256 的倍数 = 11520
-        self.assertEqual(plan["vram"], "11520mb")
-        self.assertGreaterEqual(int(plan["vram"][:-2]), int(9.4 * 1024), "要够 10 秒片单窗（约 9.4 GiB）")
+    def test_auto_targets_85_percent_of_total(self):
+        # 16 GB 卡、空闲 15.5 GB：85% = 13926 → 13824mb
+        plan = self._plan(15500)
+        self.assertEqual(plan["vram"], "13824mb")
 
-    def test_auto_never_drops_to_a_smaller_tier(self):
-        plan = self._plan(13000)          # 12.7 GB 空闲，按老逻辑会掉到 8GB
-        self.assertTrue(plan["vram"].endswith("mb"))
-        self.assertGreater(int(plan["vram"][:-2]), 8 * 1024)
+    def test_auto_never_eats_the_last_gigabyte(self):
+        # 空闲 13.4 GB：85% 是 13.9，但只许用到 13.4-1=12.4 → 12544mb
+        plan = self._plan(13721)
+        self.assertEqual(plan["vram"], "12544mb")
+        self.assertLessEqual(int(plan["vram"][:-2]), 13721 - 1024)
+
+    def test_auto_is_about_85_percent_not_a_tier(self):
+        plan = self._plan(15500)
+        mb = int(plan["vram"][:-2])
+        self.assertGreaterEqual(mb, 13 * 1024, "16G 卡上要能给到 13 GB 以上")
+        self.assertLessEqual(mb, int(16384 * 0.85))
 
     def test_tiny_free_vram_falls_back_to_six_gb(self):
-        plan = self._plan(4096)           # 只剩 4 GB，减 2 GB 不够 6 GB
+        plan = self._plan(4096)           # 空闲−1GB 只有 3 GB，不够 6 GB
         self.assertEqual(plan["vram"], "6gb")
 
     def test_manual_choice_passes_through(self):

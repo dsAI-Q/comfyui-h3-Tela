@@ -779,6 +779,63 @@ class NodeExecuteTests(unittest.TestCase):
 
     # ---------------------------------------------------------- 控件顺序（老工作流按位置存值）
 
+    def test_native_path_returns_video_latent(self):
+        """原生接口链路：一次渲染同时拿到画面/声音/潜空间，mp4 仍然落盘。"""
+        import numpy as np
+        import torch
+
+        old_available = backend.native_available
+        old_render = backend.render_via_abi
+        backend.native_available = lambda exe: True
+
+        def fake_native(**kw):
+            kw["output"].write_bytes(b"stub-mp4")
+            return {"images": np.zeros((2, 4, 4, 3), dtype="float32"),
+                    "audio": {"waveform": np.zeros((1, 2, 64), dtype="float32"), "sample_rate": 32000},
+                    "latent": np.zeros((24, 2, 4, 4), dtype="float32"),
+                    "width": 4, "height": 4, "frames": 2, "timings": {}}
+
+        backend.render_via_abi = fake_native
+        try:
+            images, audio, mp4, latent = self._run()
+        finally:
+            backend.native_available = old_available
+            backend.render_via_abi = old_render
+        self.assertIsNotNone(latent, "原生接口必须把潜空间带回来")
+        self.assertEqual(tuple(latent["samples"].shape), (1, 24, 2, 4, 4))
+        self.assertEqual(latent["samples"].dtype, torch.float32)
+        self.assertEqual(tuple(images.shape), (2, 4, 4, 3))
+        self.assertEqual(audio["sample_rate"], 32000)
+        self.assertTrue(Path(mp4).is_file())
+
+    def test_cli_path_is_forced_by_the_env_flag(self):
+        """H3_TELA_CLI=1 时即使有原生库也走命令行（逃生口）。"""
+        import os
+        old_available = backend.native_available
+        backend.native_available = lambda exe: True
+        os.environ["H3_TELA_CLI"] = "1"
+        try:
+            _, _, _, latent = self._run()
+        finally:
+            os.environ.pop("H3_TELA_CLI", None)
+            backend.native_available = old_available
+        self.assertIsNone(latent)
+        self.assertIn("args", self.calls)
+
+    def test_old_engine_with_many_audio_refs_falls_back_to_cli(self):
+        """abi v4 只有一轨音频输入：多段参考音频时回退命令行，别把能跑的功能弄坏。"""
+        import torch
+        old_available = backend.native_available
+        backend.native_available = lambda exe: True
+        audio = {"waveform": torch.zeros(1, 2, 4410), "sample_rate": 44100}
+        try:
+            _, _, _, latent = self._run(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3),
+                                        参考音频1=audio, 参考音频2=audio)
+        finally:
+            backend.native_available = old_available
+        self.assertIsNone(latent)
+        self.assertIn("args", self.calls)
+
     def test_widget_order_is_backward_compatible(self):
         spec = self.nodes.DsaiH3TelaSampler.INPUT_TYPES()
         self.assertEqual(list(spec["required"]), [

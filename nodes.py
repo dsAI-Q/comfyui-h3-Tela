@@ -200,6 +200,27 @@ def _save_image(image, path: Path, label: str = "图片") -> Path:
     return path
 
 
+def _runtime_progress_bar():
+    """ComfyUI 的进度条；没有 comfy.utils 时返回 None（单测环境）。"""
+    try:
+        from comfy.utils import ProgressBar
+        return ProgressBar(100)
+    except Exception:
+        return None
+
+
+def _download_progress(bar):
+    """把「已下字节/总字节」映射成进度条上的 0~99（没进度条就返回 None）。"""
+    if bar is None:
+        return None
+
+    def report(received, total):
+        if total:
+            bar.update(min(99, int(received * 100 / total)))
+
+    return report
+
+
 def _force_cli() -> bool:
     """H3_TELA_CLI=1 时强制走老命令行链路（原生接口出问题时留的逃生口）。"""
     return str(os.environ.get("H3_TELA_CLI", "")).strip().lower() in ("1", "on", "true", "yes")
@@ -382,7 +403,17 @@ class DsaiH3TelaRuntime:
     def execute(self, 操作="检查"):
         before = runtime_info()
         if 操作 == "安装或更新" or not before["ok"]:
-            executable = ensure_runtime(force_update=(操作 == "安装或更新"))
+            # 下载 600 MB 级的引擎，不显示进度就像卡死：接到 ComfyUI 的进度条上
+            bar = _runtime_progress_bar()
+
+            def on_progress(received, total):
+                if bar is not None and total:
+                    bar.update(min(99, int(received * 100 / total)))
+
+            executable = ensure_runtime(force_update=(操作 == "安装或更新"),
+                                        progress=on_progress if bar is not None else None)
+            if bar is not None:
+                bar.update(100)
             after = runtime_info()
             log(f"运行时：{after['message']}　{after['exe']}")
             return (f"{after['message']}　{after['exe']}",)
@@ -593,7 +624,8 @@ class DsaiH3TelaSampler:
         work = Path(tempfile.mkdtemp(prefix="dsai_h3_tela_", dir=str(_temp_root())))
         progress = _comfy_progress()
         try:
-            executable = ensure_runtime()
+            # 第一次跑时引擎可能还要下 600 MB：接到同一个进度条上，别让人以为卡死
+            executable = ensure_runtime(progress=_download_progress(progress))
             info = read_identity(executable)
             log(f"tela {info[0] if info else '?'}：{executable}")
 

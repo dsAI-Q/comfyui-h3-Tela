@@ -18,7 +18,6 @@ H3_FPS = 24
 MAX_REFERENCE_IMAGES = 9
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-VRAM_TIERS = ((24, "24gb"), (16, "16gb"), (12, "12gb"), (8, "8gb"), (6, "6gb"))
 MB = 1024 * 1024
 
 
@@ -183,7 +182,9 @@ def plan_memory(vram_choice: str = "auto", ram_limit_mb: int = 0,
                 reserve_vram_mb: int = 2048, reserve_ram_mb: int = 0) -> dict:
     """按本机硬件算显存预算与内存上限。
 
-    vram_choice 传 auto 时：空闲显存 − 预留(2 GB)，取能装下的最高档（6/8/12/16/24 GB）。
+    vram_choice 传 auto 时：空闲显存 − 预留(2 GB)，直接给这个精确额度（按 256 MB 向下取整）。
+    以前是取 6/8/12/16/24 档里能装下的最高档，问题是 13.4 GB 空闲算出来 11.4 GB、
+    不够 12GB 档就掉到 8GB，10 秒片单窗要 9.4 GiB 就被逼去分窗了。
     ram_limit_mb 传 0 时：可用内存 − 预留（总内存的 15%，夹在 4~8 GB），下限 4 GB。
     结果写进 H3_HOST_PIN_LIMIT_MB，tela 的常驻内存就压在这个值以内。
     """
@@ -199,11 +200,10 @@ def plan_memory(vram_choice: str = "auto", ram_limit_mb: int = 0,
         vram_arg = vram_choice
     else:
         usable = max(0, gpu_free - reserve_vram_mb) if gpu_free else 0
-        vram_arg = "6gb"
-        for size, label in VRAM_TIERS:
-            if usable >= size * 1024:
-                vram_arg = label
-                break
+        if usable >= 6 * 1024:
+            vram_arg = "%dmb" % int(usable // 256 * 256)
+        else:
+            vram_arg = "6gb"
 
     if not reserve_ram_mb:
         reserve_ram_mb = int(min(8192, max(4096, total_ram * 0.15))) if total_ram else 4096

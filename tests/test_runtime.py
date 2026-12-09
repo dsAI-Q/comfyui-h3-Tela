@@ -224,6 +224,14 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("none", specs)
         self.assertEqual(args.count("--lora"), 3)
 
+    def test_ref_tokens_flag(self):
+        args = self._args(ref_tokens="pcrg")
+        i = args.index("--ref-tokens")
+        self.assertEqual(args[i + 1], "pcrg")
+
+    def test_full_ref_tokens_is_not_passed(self):
+        self.assertNotIn("--ref-tokens", self._args())
+
     def test_window_args(self):
         args = self._args(window_frames=39, window_overlap=17,
                           window_blend="average", window_rope="global")
@@ -240,6 +248,17 @@ class CommandTests(unittest.TestCase):
         backend.cli_help = lambda exe, timeout=15: "render --prompt"
         with self.assertRaises(backend.TelaError):
             self._args()
+
+
+class RefLoraModeTests(unittest.TestCase):
+    def test_ref_mode_needs_codec(self):
+        loras = [(Path("codecopsd.safetensors"), 1.0, "ref")]
+        with self.assertRaises(backend.TelaError):
+            backend.validate_loras(Path("c.safetensors"), loras, "full")
+        backend.validate_loras(Path("c.safetensors"), loras, "codec")
+
+    def test_branch_is_always_fine(self):
+        backend.validate_loras(Path("c.safetensors"), [(Path("x.safetensors"), 1.0, "branch")])
 
 
 class ReadMp4Tests(unittest.TestCase):
@@ -489,6 +508,42 @@ class NodeExecuteTests(unittest.TestCase):
         argv = self.calls["args"]
         self.assertNotIn("--cuda-graph", argv)
         self.assertNotIn("--spark", argv)
+
+    def test_codec_pruning_attaches_the_ref_lora(self):
+        self.old[(backend, "find_codecopsd_lora")] = backend.find_codecopsd_lora
+        backend.find_codecopsd_lora = lambda: Path("codecopsd_minimax_h3_ref2va.safetensors")
+        try:
+            self._run(参考剪枝="codec（H.264 剪枝，要 LoRA）")
+        finally:
+            backend.find_codecopsd_lora = self.old.pop((backend, "find_codecopsd_lora"))
+        argv = self.calls["args"]
+        i = argv.index("--ref-tokens")
+        self.assertEqual(argv[i + 1], "codec")
+        specs = [a for j, a in enumerate(argv) if j and argv[j - 1] == "--lora"]
+        self.assertTrue(any("codecopsd_minimax_h3_ref2va.safetensors" in s and s.endswith(":ref")
+                        for s in specs), specs)
+
+    def test_codec_pruning_without_the_lora_is_explained(self):
+        self.old[(backend, "find_codecopsd_lora")] = backend.find_codecopsd_lora
+        backend.find_codecopsd_lora = lambda: None
+        try:
+            with self.assertRaises(backend.TelaError) as ctx:
+                self._run(参考剪枝="codec（H.264 剪枝，要 LoRA）")
+        finally:
+            backend.find_codecopsd_lora = self.old.pop((backend, "find_codecopsd_lora"))
+        self.assertIn("CodecOPSD", str(ctx.exception))
+        self.assertNotIn("args", self.calls)
+
+    def test_codec_pruning_rejects_windowing(self):
+        self.old[(backend, "find_codecopsd_lora")] = backend.find_codecopsd_lora
+        backend.find_codecopsd_lora = lambda: Path("codecopsd.safetensors")
+        try:
+            with self.assertRaises(backend.TelaError) as ctx:
+                self._run(参考剪枝="codec（H.264 剪枝，要 LoRA）", 分段数量=5)
+        finally:
+            backend.find_codecopsd_lora = self.old.pop((backend, "find_codecopsd_lora"))
+        self.assertIn("分窗", str(ctx.exception))
+        self.assertNotIn("args", self.calls)
 
     def test_mp4_is_saved_into_output_dir(self):
         images, audio, mp4 = self._run()
@@ -742,8 +797,8 @@ class NodeExecuteTests(unittest.TestCase):
             "参考视频1路径", "参考视频2路径", "参考视频3路径",
             "参考音频1路径", "参考音频2路径", "参考音频3路径",
             "模型路径", "文本编码器路径", "视频VAE路径", "音频VAE路径",
-            "LoRA模式", "回读帧数上限", "加速模式"])
-        self.assertEqual(len(widgets) + len(spec["required"]), 45)
+            "LoRA模式", "回读帧数上限", "加速模式", "参考剪枝"])
+        self.assertEqual(len(widgets) + len(spec["required"]), 46)
         self.assertEqual(optional["参考视频1"][0], "VIDEO")
         self.assertEqual(optional["参考音频1"][0], "AUDIO")
         self.assertEqual(optional["LoRA栈"][0], "LORA_STACK")

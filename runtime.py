@@ -429,6 +429,24 @@ def verify_archive(archive: Path) -> None:
             raise RuntimeError(f"Downloaded file is not a valid tar.gz: {archive}")
 
 
+def _looks_complete(archive: Path) -> bool:
+    """包是不是完整的（zip/tar 结构能读出来）。不完整就是上次没下完或下坏了。"""
+    try:
+        verify_archive(archive)
+        return True
+    except (RuntimeError, OSError, zipfile.BadZipFile, tarfile.TarError):
+        return False
+
+
+def _archive_plan(complete: bool, have: int, total: int) -> str:
+    """决定拿这个包怎么办：skip=能用；resume=只下剩下的；fresh=删掉重下。"""
+    if complete:
+        return "skip"
+    if total and 0 < have < total:
+        return "resume"
+    return "fresh"
+
+
 def extract(archive: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     if archive.suffix == ".zip":
@@ -561,11 +579,28 @@ def _install_locked(progress) -> Path:
             log(f"用现成的压缩包：{archive}")
             break
 
-    if not archive.is_file() or archive.stat().st_size == 0:
-        url = latest_url(name)
-        log(f"没有找到 tela 引擎，自动下载官方最新版：{url}")
+    url = latest_url(name)
+    have = archive.stat().st_size if archive.is_file() else 0
+    complete = archive.is_file() and _looks_complete(archive)
+    if not complete:
+        total, _ranged = _probe_total(url)
+        plan = _archive_plan(complete, have, total)
+        if plan == "resume":
+            log(f"上次没下完（{have // (1024 * 1024)} / {total // (1024 * 1024)} MB），接着续传")
+        elif have:
+            log(f"上次下的包是坏的（{have // (1024 * 1024)} MB，校验不过），删掉重下")
+            archive.unlink(missing_ok=True)
+        else:
+            log(f"没有找到 tela 引擎，自动下载官方最新版：{url}")
         download(url, archive, progress)
-    verify_archive(archive)
+    try:
+        verify_archive(archive)
+    except RuntimeError:
+        # 下载完了但校验还是不过：多半是代理/加速器返回了错误页，别让坏包一直卡着
+        archive.unlink(missing_ok=True)
+        raise RuntimeError(
+            "引擎包下载完但校验失败（常见于加速器/代理返回了错误页面）。已经删掉坏包，"
+            "关掉加速器再点一次「安装或更新」，或手动把官方 tela-windows-x86_64.zip 放进插件目录。")
 
     staging = RUNTIME_DIR / f"staging-{os.getpid()}"
     if staging.exists():

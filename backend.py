@@ -560,6 +560,24 @@ def lora_stack_entries(stack, mode: str = "branch") -> list[tuple[Path, float, s
             for name, strength, _clip in lora_stack_items(stack)]
 
 
+def find_codecopsd_lora() -> Path | None:
+    """在 models/loras 里找 CodecOPSD 的参考行 LoRA（文件名含 codecopsd）。"""
+    try:
+        import folder_paths
+        names = folder_paths.get_filename_list("loras")
+    except Exception:
+        return None
+    for name in names:
+        if "codecopsd" in Path(name).name.lower():
+            try:
+                full = folder_paths.get_full_path("loras", name)
+            except Exception:
+                full = None
+            if full and Path(full).is_file():
+                return Path(full)
+    return None
+
+
 def merge_loras(entries) -> list[tuple[Path, float, str]]:
     """同一个文件只挂一次；强度 0 当作没挂（省显存也省一次加载）。"""
     merged: list[tuple[Path, float, str]] = []
@@ -573,8 +591,8 @@ def merge_loras(entries) -> list[tuple[Path, float, str]]:
     return merged
 
 
-def validate_loras(checkpoint: Path, loras) -> None:
-    """tela 的 :fold 只能融进 INT8/BF16 基底，:ref 要配 --ref-tokens codec。
+def validate_loras(checkpoint: Path, loras, ref_tokens: str = "full") -> None:
+    """tela 的 :fold 只能融进 INT8/BF16 基底，:ref 只能配 --ref-tokens codec。
     这两种在本地先挡下来，说清楚该怎么办，别等 tela 报一句难懂的参数错。"""
     name = Path(checkpoint).name.lower()
     quantized = any(token in name for token in ("int4", "nvfp4", "w4a4"))
@@ -583,10 +601,10 @@ def validate_loras(checkpoint: Path, loras) -> None:
             raise TelaError(
                 f"{Path(path).name}: fold cannot be applied to an already quantized checkpoint "
                 f"({Path(checkpoint).name}); pick branch, or switch to an INT8/BF16 base model.")
-        if kind == "ref":
+        if kind == "ref" and ref_tokens != "codec":
             raise TelaError(
-                f"{Path(path).name}: ref mode is for the CodecOPSD reference-row LoRA together with "
-                f"--ref-tokens codec, which this plugin does not enable; pick branch.")
+                f"{Path(path).name}: ref 只用于 CodecOPSD 参考行 LoRA，且必须配合「参考剪枝 = codec」；"
+                f"请把它改成 branch，或打开 codec 剪枝。")
 
 
 _HELP_CACHE: dict[tuple[str, float, int], str] = {}
@@ -620,6 +638,7 @@ def build_command(
     window_frames: int = 0, window_overlap: int = 0,
     window_blend: str = "auto", window_rope: str = "local",
     speed_flags: list[str] = (),
+    ref_tokens: str = "full",
 ) -> list[str]:
     helpers = cached_help(executable)
     if "--checkpoint" not in helpers:
@@ -669,6 +688,8 @@ def build_command(
                      "--window-blend", window_blend,
                      "--window-rope", window_rope])
     args.extend(speed_flags)
+    if ref_tokens and ref_tokens != "full":
+        args.extend(["--ref-tokens", ref_tokens])
     return args
 
 

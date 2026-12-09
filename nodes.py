@@ -200,6 +200,54 @@ def _save_image(image, path: Path, label: str = "图片") -> Path:
     return path
 
 
+def _force_cli() -> bool:
+    """H3_TELA_CLI=1 时强制走老命令行链路（原生接口出问题时留的逃生口）。"""
+    return str(os.environ.get("H3_TELA_CLI", "")).strip().lower() in ("1", "on", "true", "yes")
+
+
+def _split_h3_latent(value):
+    """ComfyUI 的 H3 LATENT：可能是嵌套张量（视频 + 音频），也可能只有视频。
+    视频 latent 的形状是 [1, 24, T, H, W]，T 必须是 5×n+2。"""
+    if not isinstance(value, dict) or value.get("samples") is None:
+        raise backend.TelaError("H3 Latent 需要接一个 LATENT（本插件的 video_latent 或 ComfyUI 的 H3 采样器）。")
+    samples = value["samples"]
+    tensors = getattr(samples, "tensors", None)
+    video = tensors[0] if tensors else samples
+    if hasattr(video, "detach"):
+        video = video.detach()
+    if video.ndim == 4 and int(video.shape[0]) == 24:
+        video = video.unsqueeze(0)
+    if video.ndim != 5 or int(video.shape[1]) != 24:
+        raise backend.TelaError(
+            f"H3 Latent 的形状不对：{tuple(video.shape)}（需要 [1, 24, T, H, W]，24 是 H3 的潜空间通道数）")
+    t = int(video.shape[2])
+    if t < 2 or (t - 2) % 5:
+        raise backend.TelaError(
+            f"H3 Latent 的时间长度不对：{t} 个切片（需要 5×n+2，比如 2 / 7 / 12…；"
+            f"对应 5 / 22 / 39 … 帧）")
+    if int(video.shape[0]) != 1:
+        log(f"H3 Latent 一次接进来 {int(video.shape[0])} 条，只用第 1 条")
+        video = video[:1]
+    return video.float().cpu().contiguous()
+
+
+def _write_latent_canvas(value, work: Path, denoise: float) -> dict:
+    """把接进来的 H3 LATENT 存成 tela 认的 canvas 文件（{"video": [24,T,H,W]} float32）。"""
+    from safetensors.torch import save_file
+
+    video = _split_h3_latent(value)
+    denoise = max(0.01, min(1.0, float(denoise)))
+    if denoise >= 1.0:
+        raise backend.TelaError(
+            "「潜空间降噪」必须小于 1.0，否则等于把接进来的 latent 整个丢掉重新生成。"
+            "想保留原来的画面就从 0.3~0.6 试起。")
+    t, h, w = int(video.shape[2]), int(video.shape[3]), int(video.shape[4])
+    path = work / "latent_canvas.safetensors"
+    save_file({"video": video[0]}, str(path), metadata={"format": "h3_video_latent"})
+    return {"path": path, "denoise": denoise,
+            "width": w * 16, "height": h * 16, "frames": (t - 2) // 5 * 17 + 5}
+
+
 def _video_to_file(video, work: Path, stem: str, label: str) -> Path:
     """ComfyUI 的 VIDEO → 本地文件。
     没裁剪过的 mp4 原文件直接用（不重编码，音轨原样保留）；
@@ -502,15 +550,22 @@ class DsaiH3TelaSampler:
                 "tooltip": "标准=静态图（要权重全常驻才生效，流式时 tela 会自己关掉）；激进=再加稀疏注意力；都关=兼容优先。"}),
             "参考剪枝": (list(REF_TOKENS), {
                 "tooltip": "参考图/视频的 token 剪枝：codec 用 H.264 丢冗余（要 CodecOPSD LoRA），pcrg 免训练；长参考视频更快。"}),
+            "潜空间降噪": ("FLOAT", {"default": 0.5, "min": 0.01, "max": 1.0, "step": 0.01, "tooltip":
+                                    "接了「H3 Latent」才生效：越小越保留原 latent 的画面，越大越重新生成（0.3~0.6 常见）。"}),
         }
+        # 接力输入：接上一个节点出的 H3 潜空间，做二采/续画（引擎给了 --canvas 才用得上）
+        optional["H3 Latent"] = ("LATENT", {
+            "tooltip": "接 H3 视频潜空间，在它上面继续采样（要 tela 新版引擎支持 latent 画布）："
+                       "尺寸和帧数按 latent 走。"})
         return {"required": required, "optional": optional}
 
-    RETURN_TYPES = ("IMAGE", "AUDIO", "STRING")
-    RETURN_NAMES = ("images", "audio", "mp4")
+    RETURN_TYPES = ("IMAGE", "AUDIO", "STRING", "LATENT")
+    RETURN_NAMES = ("images", "audio", "mp4", "video_latent")
     OUTPUT_TOOLTIPS = (
         "成片画面：24 帧/秒的 IMAGE 批次，可接预览或 Create Video。",
         "成片声音：AUDIO。",
         "成片 mp4 的完整保存路径。",
+        "成片潜空间：H3 视频 latent [1,24,T,H,W]，可接去放大或第二阶段采样。",
     )
     FUNCTION = "execute"
     CATEGORY = CATEGORY
@@ -533,7 +588,8 @@ class DsaiH3TelaSampler:
                 参考视频1路径="", 参考视频2路径="", 参考视频3路径="",
                 参考音频1路径="", 参考音频2路径="", 参考音频3路径="",
                 模型路径="", 文本编码器路径="", 视频VAE路径="", 音频VAE路径="",
-                LoRA模式="分支 branch（推荐）", 回读帧数上限=0, 加速模式="标准（静态图，推荐）", 参考剪枝="不剪（默认）"):
+                LoRA模式="分支 branch（推荐）", 回读帧数上限=0, 加速模式="标准（静态图，推荐）", 参考剪枝="不剪（默认）",
+                潜空间降噪=0.5, H3Latent=None):
         work = Path(tempfile.mkdtemp(prefix="dsai_h3_tela_", dir=str(_temp_root())))
         progress = _comfy_progress()
         try:
@@ -549,6 +605,22 @@ class DsaiH3TelaSampler:
             width = backend.align_dimension(宽)
             height = backend.align_dimension(高)
             frames = backend.frames_for_seconds(时长秒)
+
+            # 接了 H3 Latent：尺寸/帧数一律按 latent 走，用 --canvas 在它上面继续采样
+            latent_canvas = None
+            if H3Latent is not None:
+                if not backend.supports_latent_canvas(executable):
+                    raise backend.TelaError(
+                        "接了 H3 Latent，但这条 tela 引擎还不支持「用潜空间当画布」"
+                        "（0.5.18 及更早的正式版都还不支持，要等上游 tela 发布带 read_latent_canvas 的版本）。"
+                        "本插件的这段代码已经就绪：引擎更新后同一个节点直接可用，不用改工作流。"
+                        "现在想继续画就用「首帧 / 参考图」接画面，或者等引擎更新。")
+                latent_canvas = _write_latent_canvas(H3Latent, work, float(潜空间降噪))
+                width, height, frames = latent_canvas["width"], latent_canvas["height"], latent_canvas["frames"]
+                if (width, height, frames) != (backend.align_dimension(宽), backend.align_dimension(高),
+                                               backend.frames_for_seconds(时长秒)):
+                    log(f"接了 H3 Latent：按 latent 的 {width}x{height}、{frames} 帧继续采样"
+                        f"（宽/高/时长按 latent 走，降噪 {latent_canvas['denoise']:.2f}）")
 
             pictures = []
             for index, image in enumerate(
@@ -722,14 +794,17 @@ class DsaiH3TelaSampler:
                 window_blend=window_blend, window_rope=window_rope, speed_flags=speed_flags,
                 ref_tokens=ref_mode, **weights,
             )
+            if latent_canvas is not None:
+                args.extend(["--canvas", str(latent_canvas["path"]),
+                             "--denoise", f"{latent_canvas['denoise']:g}"])
             if window_frames > 0:
                 count = backend.segment_count(frames, window_frames, window_overlap)
                 log(f"长视频分窗：分成约 {count} 段，每段 {window_frames} 帧、重叠 {window_overlap} 帧，"
                     f"混合 {window_blend}，锚点 {window_rope}")
             log("命令：" + " ".join(f'"{a}"' if " " in a else a for a in args))
-            # tela CLI 不吐百分比，这里只能按「时间 + 阶段」估算：
-            # 每 2 秒挪 1 格到 90，跑完跳到 95，读回画面时慢慢走到 99。别指望它和真实进度一致。
             state = {"pct": 0, "ticks": 0}
+            latent_result = None
+            use_native = backend.native_available(executable) and not _force_cli()
 
             def tick():
                 backend.raise_if_interrupted()      # 用户点取消就抛异常，run_tela 会杀掉 tela
@@ -738,35 +813,83 @@ class DsaiH3TelaSampler:
                     state["pct"] += 1
                     progress.update(state["pct"])
 
-            backend.run_tela(args, work / "tela.log", progress=tick, env=plan["env"])
-            if progress:
-                progress.update(95)
+            def tick_native(info: dict):
+                """原生接口会报真实阶段/步数，进度条比按时间估的准。"""
+                backend.raise_if_interrupted()
+                if progress is not None:
+                    steps = int(info.get("steps") or 0)
+                    step = int(info.get("step") or 0)
+                    stage = info.get("stage")
+                    if steps > 0 and stage in ("sample", "step", "block"):
+                        pct = 5 + int(85 * min(step + 1, steps) / steps)
+                    elif stage == "decode":
+                        pct = 92
+                    else:
+                        pct = max(3, state["pct"])
+                    if pct > state["pct"]:
+                        state["pct"] = pct
+                        progress.update(pct)
 
-            def read_tick():
-                backend.raise_if_interrupted()      # 读回也要能取消
-                if progress is not None and state["pct"] < 99:
-                    state["pct"] += 1
-                    progress.update(state["pct"])
-
-            try:
-                images, audio = backend.read_mp4(output, max_frames=read_limit, progress=read_tick)
-            except BaseException as error:
-                # 渲染已经跑完了，读回失败/被取消也别把成片弄丢
-                kept = None
+            if use_native:
                 try:
-                    kept = _keep_render(output)
-                    if kept:
-                        log(f"读回成片失败，但成片已保存：{kept}")
-                except Exception:
-                    pass
-                if kept and isinstance(error, backend.TelaError):
-                    raise backend.TelaError(f"{error}（成片已经保存：{kept}）") from error
-                raise
+                    result = backend.render_via_abi(
+                        executable=executable, args=args, prompt=提示词,
+                        width=width, height=height, frames=frames, seed=int(种子), cfg=float(CFG),
+                        output=output, log_path=work / "tela.log", env=plan["env"],
+                        progress=tick_native, read_limit=read_limit, work=work)
+                except BaseException as error:
+                    kept = None
+                    try:
+                        kept = _keep_render(output)
+                        if kept:
+                            log(f"渲染中途出错，但成片已保存：{kept}")
+                    except Exception:
+                        pass
+                    if kept and isinstance(error, backend.TelaError):
+                        raise backend.TelaError(f"{error}（成片已经保存：{kept}）") from error
+                    raise
+                import numpy as _np
+                import torch as _torch
+                images = _torch.from_numpy(_np.ascontiguousarray(result["images"]))
+                sound = result["audio"]
+                audio = {"waveform": _torch.from_numpy(_np.ascontiguousarray(sound["waveform"])),
+                         "sample_rate": int(sound["sample_rate"])}
+                if result.get("latent") is not None:
+                    latent_result = {"samples": _torch.from_numpy(
+                        _np.ascontiguousarray(result["latent"])).unsqueeze(0).float()}
+                if progress:
+                    progress.update(95)
+            else:
+                backend.run_tela(args, work / "tela.log", progress=tick, env=plan["env"])
+                if progress:
+                    progress.update(95)
+
+                def read_tick():
+                    backend.raise_if_interrupted()      # 读回也要能取消
+                    if progress is not None and state["pct"] < 99:
+                        state["pct"] += 1
+                        progress.update(state["pct"])
+
+                try:
+                    images, audio = backend.read_mp4(output, max_frames=read_limit, progress=read_tick)
+                except BaseException as error:
+                    # 渲染已经跑完了，读回失败/被取消也别把成片弄丢
+                    kept = None
+                    try:
+                        kept = _keep_render(output)
+                        if kept:
+                            log(f"读回成片失败，但成片已保存：{kept}")
+                    except Exception:
+                        pass
+                    if kept and isinstance(error, backend.TelaError):
+                        raise backend.TelaError(f"{error}（成片已经保存：{kept}）") from error
+                    raise
+                log("这条引擎走的是命令行模式，拿不到潜空间输出（video_latent 为空）")
             if progress:
                 progress.update(99)
             saved = _keep_render(output)
             log(f"成片：{saved}")
-            return (images, audio, str(saved))
+            return (images, audio, str(saved), latent_result)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 

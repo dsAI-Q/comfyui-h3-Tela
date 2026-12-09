@@ -440,7 +440,7 @@ class NodeExecuteTests(unittest.TestCase):
             "vram": "12gb", "env": {}, "gpu_free_mb": 12000, "gpu_total_mb": 16384,
             "ram_total_mb": 32768, "ram_avail_mb": 24000, "ram_cap_mb": 20000})
         patch(backend, "describe_plan", lambda plan: "stub")
-        patch(backend, "cli_help", lambda exe, timeout=15: "render --checkpoint --ref")
+        patch(backend, "cli_help", lambda exe, timeout=15: "render --checkpoint --ref --cuda-graph --spark")
         patch(backend, "log", lambda *a, **k: None)
         patch(backend, "run_tela", fake_run)
         patch(backend, "read_mp4", fake_read_mp4)
@@ -472,6 +472,23 @@ class NodeExecuteTests(unittest.TestCase):
         self._run(提示词="a cat")
         self.assertTrue(self.calls["prompt_arg"].startswith("@"))
         self.assertEqual(self.calls["prompt_text"], "a cat")
+
+    def test_accel_flags_reach_the_command(self):
+        self._run()
+        argv = self.calls["args"]
+        self.assertEqual(argv[argv.index("--cuda-graph") + 1], "auto")
+        self.assertNotIn("--spark", argv)
+
+    def test_aggressive_mode_adds_spark(self):
+        self._run(加速模式="激进（静态图 + 稀疏注意力）")
+        argv = self.calls["args"]
+        self.assertEqual(argv[argv.index("--spark") + 1], "on")
+
+    def test_off_mode_adds_no_accel(self):
+        self._run(加速模式="兼容优先（都关）")
+        argv = self.calls["args"]
+        self.assertNotIn("--cuda-graph", argv)
+        self.assertNotIn("--spark", argv)
 
     def test_mp4_is_saved_into_output_dir(self):
         images, audio, mp4 = self._run()
@@ -725,8 +742,8 @@ class NodeExecuteTests(unittest.TestCase):
             "参考视频1路径", "参考视频2路径", "参考视频3路径",
             "参考音频1路径", "参考音频2路径", "参考音频3路径",
             "模型路径", "文本编码器路径", "视频VAE路径", "音频VAE路径",
-            "LoRA模式", "回读帧数上限"])
-        self.assertEqual(len(widgets) + len(spec["required"]), 44)
+            "LoRA模式", "回读帧数上限", "加速模式"])
+        self.assertEqual(len(widgets) + len(spec["required"]), 45)
         self.assertEqual(optional["参考视频1"][0], "VIDEO")
         self.assertEqual(optional["参考音频1"][0], "AUDIO")
         self.assertEqual(optional["LoRA栈"][0], "LORA_STACK")
@@ -1081,6 +1098,25 @@ class VramChoiceTests(unittest.TestCase):
         self.assertIn("6GB", options)
         self.assertEqual(options[options.index("6GB") + 1], "8GB", "6GB 排在 8GB 前面")
         self.assertEqual(options[0], "自动（按空闲显存算）", "自动仍在第一项，老工作流不受影响")
+
+
+class AccelTests(unittest.TestCase):
+    """加速模式 → tela 参数（静态图 / 稀疏注意力）。"""
+
+    HELP = "render --checkpoint --ref --cuda-graph"
+
+    def test_default_is_cuda_graph(self):
+        self.assertEqual(backend.accel_flags("graph", self.HELP), ["--cuda-graph", "auto"])
+
+    def test_aggressive_adds_spark(self):
+        self.assertEqual(backend.accel_flags("graph+spark", self.HELP),
+                         ["--cuda-graph", "auto", "--spark", "on"])
+
+    def test_off_adds_nothing(self):
+        self.assertEqual(backend.accel_flags("off", self.HELP), [])
+
+    def test_old_engine_gets_no_flags(self):
+        self.assertEqual(backend.accel_flags("graph+spark", "render --checkpoint"), [])
 
 
 class WindowSegmentTests(unittest.TestCase):

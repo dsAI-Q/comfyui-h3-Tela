@@ -79,6 +79,24 @@ def window_from_segments(frames: int, segments: int) -> tuple[int, int]:
     return window, max(0, overlap)
 
 
+def accel_flags(mode: str, help_text: str) -> list[str]:
+    """加速模式 → tela 参数。
+
+    graph：--cuda-graph auto（DiT 静态图，官方称与 eager 完全一致）。
+    graph+spark：再加 --spark on（0.5.x 接受，但 help 里不一定列出，所以按 --cuda-graph 判断引擎够新）。
+    off：不加任何参数。
+    老引擎（help 里没有 --cuda-graph）一律不加，免得直接报 unknown flag。
+    """
+    text = help_text or ""
+    flags: list[str] = []
+    mode = (mode or "graph").lower()
+    if mode in ("graph", "graph+spark") and "--cuda-graph" in text:
+        flags += ["--cuda-graph", "auto"]
+    if mode == "graph+spark" and ("--spark" in text or "--cuda-graph" in text):
+        flags += ["--spark", "on"]
+    return flags
+
+
 def window_plan(frames: int, segments: int, overlap: int,
                 blend: str = "auto", rope: str = "local") -> tuple[int, int, str, str]:
     """把「分段数量」翻译成 tela 的分窗参数。
@@ -601,6 +619,7 @@ def build_command(
     first_frame: Path | None = None, last_frame: Path | None = None,
     window_frames: int = 0, window_overlap: int = 0,
     window_blend: str = "auto", window_rope: str = "local",
+    speed_flags: list[str] = (),
 ) -> list[str]:
     helpers = cached_help(executable)
     if "--checkpoint" not in helpers:
@@ -649,6 +668,7 @@ def build_command(
                      "--window-overlap", str(window_overlap),
                      "--window-blend", window_blend,
                      "--window-rope", window_rope])
+    args.extend(speed_flags)
     return args
 
 

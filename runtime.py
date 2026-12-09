@@ -34,6 +34,7 @@ LOG_PREFIX = "[comfyui-h3-Tela]"
 
 DOWNLOAD_CHUNK = 4 * 1024 * 1024
 PROGRESS_STEP = 16 * 1024 * 1024
+PARALLEL_CONNECTIONS = 4
 VERSION_RE = re.compile(r"sfumato tela (\S+) \(abi v(\d+)\)")
 
 
@@ -231,16 +232,138 @@ def _open(url: str, offset: int = 0):
     return _opener().open(request, timeout=60)
 
 
+def _probe_total(url: str, timeout: int = 30) -> tuple[int, bool]:
+    """问一下文件多大、服务器认不认 Range（不支持就只能单连接续传）。"""
+    request = urllib.request.Request(url, headers={"User-Agent": "dsai-h3-Tela",
+                                                   "Range": "bytes=0-0"})
+    try:
+        with _opener().open(request, timeout=timeout) as response:
+            content_range = response.headers.get("Content-Range") or ""
+            length = response.headers.get("Content-Length") or "0"
+    except (urllib.error.URLError, OSError):
+        return 0, False
+    match = re.search(r"/(\d+)$", content_range.strip())
+    if match:
+        return int(match.group(1)), True
+    try:
+        return int(length), False
+    except ValueError:
+        return 0, False
+
+
+def _download_piece(url: str, start: int, end: int, part: Path, on_bytes) -> None:
+    """下载 [start, end] 这一段到 part 文件（end 含）。"""
+    request = urllib.request.Request(url, headers={"User-Agent": "dsai-h3-Tela",
+                                                   "Range": f"bytes={start}-{end}"})
+    with _opener().open(request, timeout=60) as response:
+        if response.status != 206:
+            raise RuntimeError("服务器不支持分段下载")
+        got = 0
+        with part.open("wb") as handle:
+            while True:
+                chunk = response.read(DOWNLOAD_CHUNK)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                got += len(chunk)
+                on_bytes(len(chunk))
+        want = end - start + 1
+        if got != want:
+            raise RuntimeError(f"分段没下全：{got} / {want} 字节")
+
+
+def _piece_ranges(total: int, have: int, workers: int) -> list[tuple[int, int]]:
+    """把 [have, total) 切成 workers 段，返回 [(start, end), ...]（首尾相接、不重叠）。"""
+    have = max(0, min(have, total))
+    workers = max(1, int(workers))
+    if total <= have:
+        return []
+    span = (total - have) // workers
+    if span <= 0:
+        return [(have, total - 1)]
+    ranges = []
+    for index in range(workers):
+        start = have + index * span
+        end = total - 1 if index == workers - 1 else start + span - 1
+        ranges.append((start, end))
+    return ranges
+
+
+def _download_parallel(url: str, target: Path, total: int, progress=None) -> None:
+    """把「还没下的部分」切成几段并发下载，再按顺序拼到已有数据后面。
+
+    GitHub 直连被限速时，单连接常常只有 0.3 MB/s；多开几条能明显快一些。
+    已经下好的前缀（target 现有字节）保留，只并发下剩下的部分。
+    """
+    have = target.stat().st_size if target.is_file() else 0
+    if have >= total:
+        return
+    workers = max(1, min(PARALLEL_CONNECTIONS, (total - have) // (8 * 1024 * 1024) + 1))
+    ranges = _piece_ranges(total, have, workers)
+    span = (total - have) // max(1, workers)
+    parts = [target.with_name(target.name + f".part{index}") for index in range(len(ranges))]
+    for part in parts:
+        part.unlink(missing_ok=True)
+
+    done = [0]
+
+    def report(extra: int) -> None:
+        done[0] += extra
+        if progress:
+            progress(min(total, have + done[0]), total)
+
+    log(f"分段下载：{have // (1024 * 1024)} MB 已存在，剩下的 {len(ranges)} 段并发下"
+        f"（每段约 {span // (1024 * 1024)} MB）")
+    started = time.time()
+    next_report = [0]
+
+    def worker(start: int, end: int, part: Path) -> None:
+        _download_piece(url, start, end, part, report)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+        futures = [pool.submit(worker, start, end, part)
+                   for (start, end), part in zip(ranges, parts)]
+        while any(not f.done() for f in futures):
+            time.sleep(1.0)
+            if done[0] >= next_report[0] + PROGRESS_STEP:
+                next_report[0] = done[0]
+                elapsed = max(0.5, time.time() - started)
+                speed = done[0] / elapsed / (1024 * 1024)
+                remain = (total - have - done[0]) / max(speed * 1024 * 1024, 1)
+                log(f"下载中 {(have + done[0]) // (1024 * 1024)} / {total // (1024 * 1024)} MB"
+                    f"（{(have + done[0]) * 100 // total}%，{speed:.1f} MB/s，"
+                    f"约剩 {int(remain // 60)} 分 {int(remain % 60)} 秒）")
+        for future in futures:
+            future.result()                      # 有异常在这里抛出（会自动续传重试）
+
+    with target.open("ab") as sink:
+        for part in parts:
+            with part.open("rb") as source:
+                shutil.copyfileobj(source, sink, DOWNLOAD_CHUNK)
+            part.unlink(missing_ok=True)
+    if progress:
+        progress(total, total)
+
+
 def download(url: str, target: Path, progress=None, attempts: int = 3) -> None:
-    """断点续传下载；中途断了自动重试，并每 16 MB 报一次速度/剩余时间。"""
+    """下载；能分段就并发分段（快），断了自己续传重试，每 16 MB 报一次速度/剩余时间。"""
     last_error = None
     for attempt in range(1, attempts + 1):
         try:
+            total, ranged = _probe_total(url)
+            have = target.stat().st_size if target.is_file() else 0
+            if ranged and total and total - have > 32 * 1024 * 1024:
+                _download_parallel(url, target, total, progress)
+                return
             _download_once(url, target, progress)
             return
         except (urllib.error.URLError, OSError, TimeoutError, RuntimeError) as error:
             last_error = error
             size = target.stat().st_size if target.is_file() else 0
+            for part in target.parent.glob(target.name + ".part*"):
+                part.unlink(missing_ok=True)
             if size == 0:                      # 0 字节的空文件会让 zip 校验一直失败，先删掉
                 try:
                     target.unlink()

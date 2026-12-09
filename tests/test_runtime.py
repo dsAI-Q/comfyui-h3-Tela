@@ -998,6 +998,42 @@ class EngineOptionTests(unittest.TestCase):
             self.assertEqual(backend.native_library(exe).name, "h3.dll")
 
 
+class ParallelDownloadTests(unittest.TestCase):
+    """分段下载的区间计算：必须首尾相接、不重叠、不越界，续传时只下剩下的。"""
+
+    def setUp(self):
+        self.runtime = sys.modules["dsai_h3_tela.runtime"]
+
+    def test_pieces_cover_the_whole_range(self):
+        total, workers = 629624367, 4
+        pieces = self.runtime._piece_ranges(total, 0, workers)
+        self.assertEqual(len(pieces), workers)
+        self.assertEqual(pieces[0][0], 0)
+        self.assertEqual(pieces[-1][1], total - 1)
+        for (start, end), (next_start, _) in zip(pieces, pieces[1:]):
+            self.assertEqual(end + 1, next_start, "分段之间不能有缝也不能重叠")
+        self.assertEqual(sum(end - start + 1 for start, end in pieces), total)
+
+    def test_resume_only_downloads_the_rest(self):
+        pieces = self.runtime._piece_ranges(1000, 400, 3)
+        self.assertEqual(pieces[0][0], 400)
+        self.assertEqual(pieces[-1][1], 999)
+        self.assertEqual(sum(end - start + 1 for start, end in pieces), 600)
+
+    def test_already_complete_has_no_pieces(self):
+        self.assertEqual(self.runtime._piece_ranges(100, 100, 4), [])
+        self.assertEqual(self.runtime._piece_ranges(100, 120, 4), [])
+
+    def test_tiny_remainder_uses_one_piece(self):
+        self.assertEqual(self.runtime._piece_ranges(1010, 1000, 1), [(1000, 1009)])
+        # 剩下的字节比线程数还少：退化成一段，别切出 0 长度的段
+        self.assertEqual(self.runtime._piece_ranges(1002, 1000, 4), [(1000, 1001)])
+
+    def test_worker_count_is_bounded(self):
+        self.assertGreaterEqual(self.runtime.PARALLEL_CONNECTIONS, 2)
+        self.assertLessEqual(self.runtime.PARALLEL_CONNECTIONS, 8)
+
+
 class LoraLoaderTests(unittest.TestCase):
 
     def setUp(self):

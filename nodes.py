@@ -805,6 +805,12 @@ class DsaiH3TelaSampler:
             state = {"pct": 0, "ticks": 0}
             latent_result = None
             use_native = backend.native_available(executable) and not _force_cli()
+            engine_abi = info[1] if info else 0
+            if use_native and engine_abi < 5 and len(ref_audios) > 1:
+                # abi v4 的输入结构只有一轨音频，多段参考音频只能交给 CLI（这次的潜空间就拿不到）
+                log("引擎原生接口是 abi v4，多段参考音频只能走命令行模式；"
+                    "这次的 video_latent 会是空的，更新引擎（abi v5）后两者都能用。")
+                use_native = False
 
             def tick():
                 backend.raise_if_interrupted()      # 用户点取消就抛异常，run_tela 会杀掉 tela

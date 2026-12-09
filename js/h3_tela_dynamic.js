@@ -226,6 +226,50 @@ function contentHeight(node) {
   return bottom > 0 ? Math.ceil(bottom + 12) : 0;
 }
 
+// 节点刚建出来时，提示词框还没被压到固定高度，ComfyUI 先按「超高的文本框」把节点撑很高，
+// 这一瞬间量到的 last_y 全是旧位置（实测会算出 1564px，而真正需要的只有 946px）。
+// 所以压好提示词框以后要再量两轮，等控件按新高度重排完，再把多余的空白收掉。
+function fitHeight(node) {
+  clampPromptWidget(node);
+  const height = contentHeight(node);
+  if (height > 0 && Math.abs((node.size?.[1] ?? 0) - height) > 8) {
+    node.setSize([node.size[0], height]);
+    node.setDirtyCanvas?.(true, true);
+    return true;
+  }
+  return false;
+}
+
+function refitSoon(node, delays = [120, 400, 900]) {
+  for (const delay of delays) {
+    setTimeout(() => {
+      try {
+        if (node.size && !node.flags?.collapsed) fitHeight(node);
+      } catch (error) {
+        console.warn("[comfyui-h3-Tela] refit:", error);
+      }
+    }, delay);
+  }
+}
+
+function refresh(node, removeExtras) {
+  try {
+    normalizeBlankWidgets(node);
+    if (node.type === SAMPLER) {
+      ensureReferenceInputs(node, removeExtras);
+      refreshLegacyWidgets(node);
+      applyWindowWidgets(node);
+    }
+    applyDomTooltips(node);
+    clampPromptWidget(node);
+    fitHeight(node);
+    refitSoon(node);
+    node.setDirtyCanvas?.(true, true);
+  } catch (error) {
+    console.warn("[comfyui-h3-Tela] dynamic inputs:", error);
+  }
+}
+
 // 「分段数量 = 1（不分段）」时，重叠帧/混合/锚点根本不会传给 tela（分窗由引擎决定），
 // 还摆着能填会误导人。这里直接置灰（ComfyUI 会把 disabled 的控件画成半透明、也点不到）。
 function applyWindowWidgets(node) {
@@ -243,26 +287,6 @@ function applyWindowWidgets(node) {
     if (widget.syncLiveDisabled) widget.syncLiveDisabled();
   }
   if (changed) node.updateComputedDisabled?.();
-}
-
-function refresh(node, removeExtras) {
-  try {
-    normalizeBlankWidgets(node);
-    if (node.type === SAMPLER) {
-      ensureReferenceInputs(node, removeExtras);
-      refreshLegacyWidgets(node);
-      applyWindowWidgets(node);
-    }
-    applyDomTooltips(node);
-    clampPromptWidget(node);
-    const height = contentHeight(node);
-    if (height > 0 && Math.abs((node.size?.[1] ?? 0) - height) > 8) {
-      node.setSize([node.size[0], height]);
-    }
-    node.setDirtyCanvas?.(true, true);
-  } catch (error) {
-    console.warn("[comfyui-h3-Tela] dynamic inputs:", error);
-  }
 }
 
 app.registerExtension({

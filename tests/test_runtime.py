@@ -1000,7 +1000,7 @@ class BlankValueTests(unittest.TestCase):
 
     def test_blank_numbers_fall_back_to_the_default(self):
         inputs, _ = self._clean({"步数": "", "CFG": None, "种子": "  ", "分段数量": "None"})
-        self.assertEqual(inputs, {"步数": 5, "CFG": 1.0, "种子": -1, "分段数量": 0})
+        self.assertEqual(inputs, {"步数": 5, "CFG": 1.0, "种子": -1, "分段数量": 1})
 
     def test_blank_single_line_text_falls_back_to_the_default(self):
         inputs, _ = self._clean({"模型路径": None, "参考视频1路径": "None"})

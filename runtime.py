@@ -33,7 +33,7 @@ ACTIVE_FILE = RUNTIME_DIR / "active.json"
 LOG_PREFIX = "[comfyui-h3-Tela]"
 
 DOWNLOAD_CHUNK = 4 * 1024 * 1024
-PROGRESS_STEP = 32 * 1024 * 1024
+PROGRESS_STEP = 16 * 1024 * 1024
 VERSION_RE = re.compile(r"sfumato tela (\S+) \(abi v(\d+)\)")
 
 
@@ -192,18 +192,71 @@ def _windows_proxy() -> str | None:
     return None
 
 
+def _opener(no_redirect: bool = False):
+    proxy = _windows_proxy()
+    handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {})]
+    if no_redirect:
+        handlers.append(_NoRedirect())
+    return urllib.request.build_opener(*handlers)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """只要 302 的 Location（用来读 /releases/latest 跳到了哪个版本），不跟过去下页面。"""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def latest_version(timeout: int = 20) -> str | None:
+    """问 GitHub「最新正式版是哪个」，只发一个 HEAD，不下载任何东西。失败返回 None。"""
+    request = urllib.request.Request(
+        "https://github.com/sfumato-ai/tela/releases/latest",
+        method="HEAD", headers={"User-Agent": "dsai-h3-Tela"})
+    location = ""
+    try:
+        with _opener(no_redirect=True).open(request, timeout=timeout) as response:
+            location = response.headers.get("Location") or response.geturl() or ""
+    except urllib.error.HTTPError as error:
+        location = (error.headers or {}).get("Location") or ""
+    except (urllib.error.URLError, OSError):
+        return None
+    match = re.search(r"/tag/v?([0-9][0-9A-Za-z._-]*)", location)
+    return match.group(1) if match else None
+
+
 def _open(url: str, offset: int = 0):
     request = urllib.request.Request(url, headers={"User-Agent": "dsai-h3-Tela"})
     if offset:
         request.add_header("Range", f"bytes={offset}-")
-    proxy = _windows_proxy()
-    if proxy:
-        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-        return urllib.request.build_opener(handler).open(request, timeout=60)
-    return urllib.request.urlopen(request, timeout=60)
+    return _opener().open(request, timeout=60)
 
 
-def download(url: str, target: Path, progress=None) -> None:
+def download(url: str, target: Path, progress=None, attempts: int = 3) -> None:
+    """断点续传下载；中途断了自动重试，并每 16 MB 报一次速度/剩余时间。"""
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            _download_once(url, target, progress)
+            return
+        except (urllib.error.URLError, OSError, TimeoutError, RuntimeError) as error:
+            last_error = error
+            size = target.stat().st_size if target.is_file() else 0
+            if size == 0:                      # 0 字节的空文件会让 zip 校验一直失败，先删掉
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+            if attempt >= attempts:
+                break
+            log(f"下载中断（{error}；已下 {size // (1024 * 1024)} MB），2 秒后续传重试 {attempt}/{attempts - 1}")
+            time.sleep(2)
+    raise RuntimeError(
+        f"下载 tela 引擎失败：{last_error}\n"
+        "已经试了 3 次。加速器/代理不稳时先关掉它再点一次，或手动把 tela-windows-x86_64.zip "
+        f"放到 {PLUGIN_DIR} 再点「安装或更新」（会直接用本地包，不联网）。")
+
+
+def _download_once(url: str, target: Path, progress=None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     offset = target.stat().st_size if target.is_file() else 0
     if offset:
@@ -221,6 +274,7 @@ def download(url: str, target: Path, progress=None) -> None:
     total = header_length + offset
     received = offset
     next_report = (offset // PROGRESS_STEP + 1) * PROGRESS_STEP
+    started = time.time()
     with target.open(mode) as handle:
         while True:
             chunk = response.read(DOWNLOAD_CHUNK)
@@ -231,11 +285,16 @@ def download(url: str, target: Path, progress=None) -> None:
             if progress:
                 progress(received, total)
             if received >= next_report:
+                elapsed = max(0.1, time.time() - started)
+                speed = (received - offset) / elapsed / (1024 * 1024)
+                remain = (total - received) / (speed * 1024 * 1024) if speed > 0.05 else 0
                 pct = f" {received * 100 // total}%" if total else ""
-                log(f"下载中 {received // (1024 * 1024)} MB{pct}")
+                eta = f"，约剩 {int(remain // 60)} 分 {int(remain % 60)} 秒" if remain > 0 else ""
+                log(f"下载中 {received // (1024 * 1024)} / {total // (1024 * 1024)} MB{pct}"
+                    f"（{speed:.1f} MB/s{eta}）")
                 next_report += PROGRESS_STEP
     if header_length and received < total:
-        raise RuntimeError(f"Incomplete download: {received} / {total} bytes; rerun to resume.")
+        raise RuntimeError(f"download stopped at {received} / {total} bytes")
 
 
 def verify_archive(archive: Path) -> None:
@@ -335,10 +394,22 @@ class _InstallFileLock:
 def ensure_runtime(force_update: bool = False, progress=None) -> Path:
     """Return a usable tela executable, downloading the official build if needed."""
     with _install_lock:
-        if not force_update:
-            existing = find_executable()
-            if existing is not None:
+        existing = find_executable()
+        if existing is not None and not force_update:
+            return existing
+        if existing is not None and force_update:
+            # 「安装或更新」以前是无条件重下 629 MB；先问一下最新版是多少，已经是最新就别下
+            identity = read_identity(existing)
+            wanted = latest_version()
+            if identity and wanted and identity[0] == wanted:
+                log(f"已经是最新版 tela {identity[0]}（abi v{identity[1]}），不用重新下载：{existing}")
+                if progress:
+                    progress(1, 1)
                 return existing
+            if wanted:
+                log(f"最新版 tela 是 {wanted}，本机是 {identity[0] if identity else '未知'}，开始更新")
+            else:
+                log("查不到最新版本号（网络问题），按更新处理")
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         with _InstallFileLock(RUNTIME_DIR / "install.lock") as lock:
             if not lock.held and not force_update:

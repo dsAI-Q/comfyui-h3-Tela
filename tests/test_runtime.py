@@ -1083,5 +1083,37 @@ class VramChoiceTests(unittest.TestCase):
         self.assertEqual(options[0], "自动（按空闲显存算）", "自动仍在第一项，老工作流不受影响")
 
 
+class MemoryPlanTests(unittest.TestCase):
+    """自动显存预算：给的是「空闲 − 2 GB」的精确值，不再向下取整到档。"""
+
+    def _plan(self, free_mb, choice="auto"):
+        old_gpu, old_sys = backend.gpu_memory_mb, backend.system_memory_mb
+        backend.gpu_memory_mb = lambda: (16384, free_mb)
+        backend.system_memory_mb = lambda: (48256, 33000)
+        try:
+            return backend.plan_memory(choice, 0)
+        finally:
+            backend.gpu_memory_mb, backend.system_memory_mb = old_gpu, old_sys
+
+    def test_auto_is_exact_not_a_tier(self):
+        plan = self._plan(13721)          # 13.4 GB 空闲
+        # 13721 - 2048 = 11673 → 向下取 256 的倍数 = 11520
+        self.assertEqual(plan["vram"], "11520mb")
+        self.assertGreaterEqual(int(plan["vram"][:-2]), int(9.4 * 1024), "要够 10 秒片单窗（约 9.4 GiB）")
+
+    def test_auto_never_drops_to_a_smaller_tier(self):
+        plan = self._plan(13000)          # 12.7 GB 空闲，按老逻辑会掉到 8GB
+        self.assertTrue(plan["vram"].endswith("mb"))
+        self.assertGreater(int(plan["vram"][:-2]), 8 * 1024)
+
+    def test_tiny_free_vram_falls_back_to_six_gb(self):
+        plan = self._plan(4096)           # 只剩 4 GB，减 2 GB 不够 6 GB
+        self.assertEqual(plan["vram"], "6gb")
+
+    def test_manual_choice_passes_through(self):
+        self.assertEqual(self._plan(13721, "16gb")["vram"], "16gb")
+        self.assertEqual(self._plan(13721, "6gb")["vram"], "6gb")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

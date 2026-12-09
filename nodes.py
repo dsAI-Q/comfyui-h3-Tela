@@ -59,6 +59,11 @@ SPEED_MODES = {
     "激进（静态图 + 稀疏注意力）": "graph+spark",
     "兼容优先（都关）": "off",
 }
+REF_TOKENS = {
+    "不剪（默认）": "full",
+    "pcrg（免训练剪枝）": "pcrg",
+    "codec（H.264 剪枝，要 LoRA）": "codec",
+}
 LORA_NONE = "不挂 LoRA"
 
 
@@ -495,6 +500,8 @@ class DsaiH3TelaSampler:
                                     "成片 mp4 仍完整保存。"}),
             "加速模式": (list(SPEED_MODES), {
                 "tooltip": "标准=静态图（要权重全常驻才生效，流式时 tela 会自己关掉）；激进=再加稀疏注意力；都关=兼容优先。"}),
+            "参考剪枝": (list(REF_TOKENS), {
+                "tooltip": "参考图/视频的 token 剪枝：codec 用 H.264 丢冗余（要 CodecOPSD LoRA），pcrg 免训练；长参考视频更快。"}),
         }
         return {"required": required, "optional": optional}
 
@@ -526,7 +533,7 @@ class DsaiH3TelaSampler:
                 参考视频1路径="", 参考视频2路径="", 参考视频3路径="",
                 参考音频1路径="", 参考音频2路径="", 参考音频3路径="",
                 模型路径="", 文本编码器路径="", 视频VAE路径="", 音频VAE路径="",
-                LoRA模式="分支 branch（推荐）", 回读帧数上限=0, 加速模式="标准（静态图，推荐）"):
+                LoRA模式="分支 branch（推荐）", 回读帧数上限=0, 加速模式="标准（静态图，推荐）", 参考剪枝="不剪（默认）"):
         work = Path(tempfile.mkdtemp(prefix="dsai_h3_tela_", dir=str(_temp_root())))
         progress = _comfy_progress()
         try:
@@ -614,6 +621,11 @@ class DsaiH3TelaSampler:
                 frames, int(分段数量), int(重叠帧数),
                 WINDOW_BLENDS.get(窗口混合, "auto"), WINDOW_ROPES.get(窗口锚点, "local"))
             backend.validate_window(float(CFG), window_frames, window_overlap)
+            ref_mode = REF_TOKENS.get(参考剪枝, "full")
+            if ref_mode == "codec" and window_frames > 0:
+                raise backend.TelaError(
+                    "参考剪枝 codec 不能和分窗一起用（tela 会直接拒）：把「分段数量」改成 1 再跑，"
+                        "或把参考剪枝改成 pcrg（免训练）或「不剪」。")
 
             weights = dict(
                 checkpoint=backend.resolve_weight("diffusion_models", 模型, 模型路径),
@@ -639,11 +651,27 @@ class DsaiH3TelaSampler:
                         "（ref 需要 CodecOPSD LoRA 和 --ref-tokens codec），请改成「分支 branch」。")
                 requested.append((backend.resolve_weight("loras", name, ""), float(strength), kind))
             requested.extend(backend.lora_stack_entries(LoRA栈, LORA_MODES.get(LoRA模式, "branch")))
+            if ref_mode == "codec":
+                codec_lora = backend.find_codecopsd_lora()
+                if codec_lora is None:
+                    raise backend.TelaError(
+                        "选了 codec 参考剪枝，但 models/loras 里没有 CodecOPSD 的 LoRA。"
+                        "下载 codecopsd_minimax_h3_ref2va.safetensors 放到 models/loras 再来："
+                        "https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA")
+                requested.append((codec_lora, 1.0, "ref"))
+                log("参考剪枝：codec（自动挂 " + codec_lora.name + " :ref）")
+            elif ref_mode == "pcrg":
+                if len(guides) >= 2:
+                    raise backend.TelaError(
+                        "pcrg 参考剪枝最多只能配 1 段参考视频（tela 对 >=2 段会拒）；"
+                        "改「不剪」或 codec。")
+                if not guides and not pictures:
+                    log("参考剪枝 pcrg：这次没有参考图/参考视频，等于不生效")
             loras = backend.merge_loras(requested)
             dropped = len(requested) - len(loras)
             if dropped > 0:
                 log(f"LoRA 有 {dropped} 个是重复文件或强度 0，已跳过")
-            backend.validate_loras(weights["checkpoint"], loras)
+            backend.validate_loras(weights["checkpoint"], loras, ref_mode)
             if loras:
                 log(f"LoRA 共 {len(loras)} 个：" + "，".join(
                     f"{path.name} ×{strength:g}（{kind}）" for path, strength, kind in loras))
@@ -691,7 +719,8 @@ class DsaiH3TelaSampler:
                 pictures=pictures, guides=guides, ref_audios=ref_audios,
                 first_frame=first, last_frame=last,
                 window_frames=window_frames, window_overlap=window_overlap,
-                window_blend=window_blend, window_rope=window_rope, speed_flags=speed_flags, **weights,
+                window_blend=window_blend, window_rope=window_rope, speed_flags=speed_flags,
+                ref_tokens=ref_mode, **weights,
             )
             if window_frames > 0:
                 count = backend.segment_count(frames, window_frames, window_overlap)

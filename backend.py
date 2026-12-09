@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -695,6 +696,425 @@ def build_command(
 
 def _tail(text: str, limit: int = 1600) -> str:
     return text[-limit:] if len(text) > limit else text
+
+
+# ------------------------------------------------- 原生接口（拿潜空间用）
+# CLI 只能把成片存成 mp4/png，潜空间拿不出来；h3.dll 的 h3_outputs.latent
+# 会返回最终视频潜空间 [24, t, h/16, w/16]。同时省掉「写 mp4 再解码回来」。
+
+def native_library(executable: Path) -> Path | None:
+    """tela 运行时 bin 目录里的原生库；没有就返回 None（说明这份引擎是 CLI-only）。"""
+    bin_dir = Path(executable).parent
+    for name in ("h3.dll", "libh3.so"):
+        candidate = bin_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def native_available(executable: Path) -> bool:
+    return native_library(executable) is not None
+
+
+_LATENT_CANVAS_CACHE: dict[tuple[str, float, int], bool] = {}
+_LATENT_CANVAS_MARKER = b"latent --canvas"
+
+
+def _binary_has_marker(path: Path) -> bool:
+    """在引擎二进制里找特征字符串（一次 8 MB 读，找到就停）。"""
+    try:
+        with Path(path).open("rb") as handle:
+            while True:
+                block = handle.read(8 * 1024 * 1024)
+                if not block:
+                    return False
+                if _LATENT_CANVAS_MARKER in block:
+                    return True
+    except OSError:
+        return False
+
+
+def supports_latent_canvas(executable: Path) -> bool:
+    """引擎是否支持把 H3 潜空间当画布（--canvas x.safetensors）。
+
+    0.5.18 及更早的正式版都只认图片/视频（传 latent 会被丢给 ffmpeg 报
+    「Invalid data found」），main 分支才加了 read_latent_canvas。
+    这里先看 help 有没有写 latent.safetensors，再直接查二进制的特征字符串；
+    结果按「文件 + 修改时间 + 大小」缓存，不会每次都翻一遍几百 MB。
+    """
+    if "latent.safetensors>" in cached_help(executable).replace(" ", ""):
+        return True
+    library = Path(executable).parent / "h3.dll"
+    parts = []
+    for path in (Path(executable), library):
+        try:
+            stat = path.stat()
+            parts.append((str(path), stat.st_mtime, stat.st_size))
+        except OSError:
+            parts.append((str(path), 0.0, 0))
+    key = tuple(parts)
+    if key not in _LATENT_CANVAS_CACHE:
+        _LATENT_CANVAS_CACHE[key] = _binary_has_marker(Path(executable)) or _binary_has_marker(library)
+    return _LATENT_CANVAS_CACHE[key]
+
+
+def cli_to_engine_options(args: list[str]) -> tuple[list[str], list[str]]:
+    """把 build_command() 拼好的 argv 翻成原生接口的 key=value。
+
+    prompt / 尺寸 / 帧数 / 种子 / cfg 和 -o 走 h3_inputs，不进 options；
+    --ref / --guide 单独返回，由调用方按扩展名分成参考图、参考视频、参考音频。
+    """
+    options: list[str] = []
+    refs: list[str] = []
+    skip_with_value = {"--prompt", "--prompt-neg", "--width", "--height", "--frames", "--seed", "--cfg"}
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token in ("-o", "--output"):
+            i += 2
+            continue
+        if token in skip_with_value:
+            i += 2
+            continue
+        if token in ("--ref", "--guide", "--sheet"):
+            if i + 1 < len(args):
+                refs.append(args[i + 1])
+            i += 2
+            continue
+        if token == "render":
+            i += 1
+            continue
+        if token.startswith("--"):
+            key = token[2:]
+            if i + 1 < len(args) and not args[i + 1].startswith("--"):
+                options.append(f"{key}={args[i + 1]}")
+                i += 2
+            else:
+                options.append(f"{key}=on")
+                i += 1
+            continue
+        i += 1                                    # 可执行文件路径之类的杂项
+    return options, refs
+
+
+_PICTURE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+_GUIDE_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+_AUDIO_EXT = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
+
+
+def split_refs(refs: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """按扩展名把 --ref 拆成 参考图 / 参考视频 / 参考音频（和 tela CLI 的判法一致）。"""
+    pictures, guides, audios = [], [], []
+    for item in refs:
+        suffix = Path(item).suffix.lower()
+        if suffix in _PICTURE_EXT:
+            pictures.append(item)
+        elif suffix in _GUIDE_EXT:
+            guides.append(item)
+        elif suffix in _AUDIO_EXT:
+            audios.append(item)
+        else:
+            raise TelaError(f"参考素材的扩展名不认识：{item}")
+    return pictures, guides, audios
+
+
+def _probe_video(path: Path) -> dict:
+    result = subprocess.run(
+        [_ffprobe(), "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames", "-of", "json", str(path)],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    try:
+        stream = json.loads(result.stdout or "{}")["streams"][0]
+        width, height = int(stream["width"]), int(stream["height"])
+    except (ValueError, KeyError, IndexError, TypeError) as error:
+        raise TelaError(f"读不出参考视频的尺寸：{path}（{result.stderr[:200]}）") from error
+    fps = 0.0
+    # tela 自己优先用 avg_frame_rate，其次 r_frame_rate；这里照抄，挑帧才挑得一样
+    for field in ("avg_frame_rate", "r_frame_rate"):
+        raw_rate = str(stream.get(field) or "")
+        if "/" in raw_rate:
+            try:
+                num, den = raw_rate.split("/", 1)
+                if float(den) > 0 and float(num) > 0:
+                    fps = float(num) / float(den)
+                    break
+            except (ValueError, ZeroDivisionError):
+                continue
+    return {"width": width, "height": height, "fps": fps if fps > 0 else float(H3_FPS)}
+
+
+def _probe_audio_rate(path: Path) -> int:
+    result = subprocess.run(
+        [_ffprobe(), "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate",
+         "-of", "csv=p=0", str(path)],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    try:
+        rate = int((result.stdout or "").strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return 0
+    return rate if rate > 0 else 0
+
+
+def pick_guide_frames(source_frames: int, source_fps: float, target_fps: float = H3_FPS) -> list[int]:
+    """照 tela 的 pick_frames()：按时间等距取样，把 source_fps 的帧挑成 target_fps。
+
+    参考视频 30/25 fps 时引擎要求 guide fps 必须是出片 fps，所以必须先挑帧再喂。
+    这个算法和引擎逐行一致，挑出来的帧才和 CLI 相同。
+    """
+    if source_frames <= 0 or source_fps <= 0 or target_fps <= 0:
+        return []
+    base = 1.0 / source_fps
+    step = 1.0 / target_fps
+    picked: list[int] = []
+    current = 0
+    clock = step
+    while True:
+        if clock < step:
+            current += 1
+            if current >= source_frames:
+                break
+            clock += base
+        if clock < step:
+            continue
+        clock -= step
+        picked.append(current)
+    return picked
+
+
+def _decode_video_rgb(path: Path, target: Path, max_frames: int) -> dict:
+    """参考视频 → raw RGB24（原生接口要的是像素，不是文件路径）。
+
+    和 CLI 的 read_clip 一致：先按原始帧率解码前 max_frames×（原 fps/24）+2 帧，
+    再按 24 fps 等距挑帧；不这么做，动作片段的取法与 CLI 不同，画面会对不上。
+    """
+    info = _probe_video(path)
+    source_fps = info["fps"]
+    source_limit = int(math.ceil(max_frames * source_fps / H3_FPS)) + 2 if max_frames > 0 else 0
+    raw = target.with_suffix(".source.rgb")
+    arguments = [_ffmpeg(), "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24"]
+    if source_limit > 0:
+        arguments += ["-frames:v", str(source_limit)]
+    arguments += ["-y", str(raw)]
+    result = subprocess.run(arguments, capture_output=True, timeout=1800, creationflags=CREATE_NO_WINDOW)
+    if result.returncode != 0 or not raw.is_file():
+        raise TelaError(f"参考视频解码失败：{path}（{result.stderr.decode('utf-8', 'replace')[:300]}）")
+    frame_bytes = info["width"] * info["height"] * 3
+    source_frames = raw.stat().st_size // frame_bytes
+    if source_frames <= 0:
+        raw.unlink(missing_ok=True)
+        raise TelaError(f"参考视频里没有解出画面：{path}")
+    picked = pick_guide_frames(source_frames, source_fps, H3_FPS)
+    if max_frames > 0 and len(picked) > max_frames:
+        picked = picked[:max_frames]
+    if not picked:
+        raw.unlink(missing_ok=True)
+        raise TelaError(f"参考视频挑不出 24 fps 的帧：{path}")
+    try:
+        with raw.open("rb") as source, target.open("wb") as sink:
+            for index in picked:
+                source.seek(index * frame_bytes)
+                chunk = source.read(frame_bytes)
+                if len(chunk) != frame_bytes:
+                    raise TelaError(f"参考视频第 {index} 帧读不全：{path}")
+                sink.write(chunk)
+    finally:
+        raw.unlink(missing_ok=True)
+    info["frames"] = len(picked)
+    info["fps"] = float(H3_FPS)
+    info["rgb"] = str(target)
+    return info
+
+
+def _decode_audio_f32(path: Path, target: Path, rate: int = 0) -> dict | None:
+    """音轨 → raw float32 交错立体声；没有音轨返回 None。
+
+    采样率用源文件的（tela 的 read_pcm 也这么做），不做二次重采样。
+    """
+    source_rate = rate or _probe_audio_rate(path)
+    if source_rate <= 0:
+        return None
+    result = subprocess.run(
+        [_ffmpeg(), "-v", "error", "-i", str(path), "-vn", "-ac", "2", "-ar", str(source_rate),
+         "-f", "f32le", "-y", str(target)],
+        capture_output=True, timeout=1800, creationflags=CREATE_NO_WINDOW,
+    )
+    if result.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+        return None
+    return {"pcm": str(target), "rate": source_rate, "channels": 2}
+
+
+def _write_mp4(frames_bin: Path, width: int, height: int, frames: int, fps: float,
+               audio: dict | None, output: Path) -> None:
+    """原生接口只给原始像素，mp4 自己封（和 tela 一样 libx264 / crf 16 / yuv420p）。"""
+    arguments = [
+        _ffmpeg(), "-v", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps:g}",
+        "-i", str(frames_bin),
+    ]
+    if audio:
+        arguments += ["-f", "f32le", "-ar", str(audio["rate"]), "-ac", "2", "-i", audio["path"]]
+    arguments += ["-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"]
+    if audio:
+        # 音轨比画面短是常事；用 -t 卡时长，绝不能用 -shortest（会按音频长度砍掉最后一帧）
+        arguments += ["-c:a", "aac", "-b:a", "192k", "-t", f"{frames / max(1e-6, fps):.6f}"]
+    arguments += [str(output)]
+    result = subprocess.run(arguments, capture_output=True, timeout=3600, creationflags=CREATE_NO_WINDOW)
+    if result.returncode != 0 or not output.is_file():
+        raise TelaError("把画面封装成 mp4 失败：" + result.stderr.decode("utf-8", "replace")[:400])
+
+
+def render_via_abi(*, executable: Path, args: list[str], prompt: str, width: int, height: int,
+                   frames: int, seed: int, cfg: float, output: Path, log_path: Path,
+                   env: dict | None = None, progress=None, read_limit: int = 0,
+                   work: Path | None = None, extra_options: list[str] = ()) -> dict:
+    """用原生接口跑一次渲染，返回画面 / 声音 / 潜空间。
+
+    返回 dict: images(IMAGEnp) audio(dict) latent(numpy [24,t,h,w]) frames/width/height/timings
+    """
+    import numpy as np
+
+    work = Path(work or output.parent)
+    work.mkdir(parents=True, exist_ok=True)
+    options, refs = cli_to_engine_options(args)
+    pictures, guides, audios = split_refs(refs)
+    runtime_root = Path(executable).parent.parent
+    tokenizer = runtime_root / "assets" / "qwen2-tokenizer"
+    if tokenizer.is_dir():
+        options.append("tokenizer=" + str(tokenizer))
+    options.extend(extra_options)
+
+    config = {
+        "bin": str(Path(executable).parent),
+        "options": options,
+        "prompt": prompt, "prompt_neg": "",
+        "width": int(width), "height": int(height), "frames": int(frames),
+        "seed": int(seed), "cfg": float(cfg), "steps": 0,
+        "pictures": [{"path": str(pictures_item)} for pictures_item in pictures],
+        "guides": [], "audio_refs": [],
+        "progress": str(work / "abi_progress.json"),
+        "out": str(work / "abi_out"),
+    }
+    for index, picture in enumerate(config["pictures"]):
+        if not Path(picture["path"]).is_file():
+            raise TelaError(f"参考图不见了：{picture['path']}")
+    max_clip_frames = int(frames) + 32 if frames else 0
+    for index, guide in enumerate(guides, start=1):
+        info = _decode_video_rgb(Path(guide), work / f"guide_{index}.rgb", max_clip_frames)
+        sound = _decode_audio_f32(Path(guide), work / f"guide_{index}.f32")
+        config["guides"].append({
+            "rgb": info["rgb"], "width": info["width"], "height": info["height"],
+            "frames": info["frames"], "fps": info["fps"], "megapixels": 0.0,
+            "audio": sound["pcm"] if sound else None,
+            "audio_rate": sound["rate"] if sound else 32000,
+            "audio_channels": sound["channels"] if sound else 2,
+        })
+    for index, audio in enumerate(audios, start=1):
+        sound = _decode_audio_f32(Path(audio), work / f"ref_audio_{index}.f32")
+        if sound is None:
+            raise TelaError(f"参考音频里没有声音：{audio}")
+        config["audio_refs"].append(sound)
+
+    config_path = work / "abi_config.json"
+    config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    worker = Path(__file__).with_name("abi_worker.py")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    child_env = {**os.environ, **env} if env else None
+    started = time.time()
+    progress_path = work / "abi_progress.json"
+    with log_path.open("wb") as sink:
+        try:
+            process = subprocess.Popen(
+                [sys.executable, str(worker), str(config_path)],
+                stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW, env=child_env,
+            )
+        except OSError as error:
+            raise TelaError(f"启动原生渲染失败：{error}") from error
+        try:
+            while process.poll() is None:
+                time.sleep(0.5)
+                if progress:
+                    progress(_read_progress(progress_path))
+        except BaseException:
+            process.kill()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    report_path = work / "abi_out" / "report.json"
+    report = {}
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            report = {}
+    if process.returncode != 0 or not report.get("ok"):
+        detail = report.get("error") or _tail(text)
+        raise TelaError(f"tela 原生渲染失败：{detail}\n{_tail(text, 800)}")
+    log(f"tela 原生接口完成，用时 {time.time() - started:.1f} 秒；日志：{log_path}")
+    for line in text.splitlines():
+        if line.startswith(("[tela:perf]", "dit_load ", "decode ")):
+            log("  " + line)
+
+    shapes = report.get("frames") or {}
+    if not shapes:
+        raise TelaError("原生接口没有返回画面。")
+    frame_count = int(shapes["count"])
+    frame_width, frame_height = int(shapes["width"]), int(shapes["height"])
+    raw = np.fromfile(shapes["path"], dtype=np.uint8)
+    if raw.size < frame_count * frame_width * frame_height * 3:
+        raise TelaError("原生接口回传的画面数据不完整。")
+    pixels = raw[: frame_count * frame_width * frame_height * 3].reshape(
+        frame_count, frame_height, frame_width, 3)
+    limit = int(read_limit or 0)
+    if limit and frame_count > limit:
+        pixels = pixels[:limit]
+        frame_count = limit
+    images = pixels.astype(np.float32) / 255.0
+
+    audio_block = report.get("audio")
+    seconds = frame_count / float(report.get("fps") or H3_FPS)
+    if audio_block:
+        samples = int(audio_block["samples"])
+        wave = np.fromfile(audio_block["path"], dtype="<f4")
+        wave = wave[: samples * 2].reshape(-1, 2).T
+        rate = int(audio_block["rate"])
+        if limit and frame_count < int(shapes["count"]):
+            wave = wave[:, : int(rate * seconds)]
+        audio_value = {"waveform": wave[None, ...], "sample_rate": rate}
+    else:
+        audio_value = {"waveform": np.zeros((1, 2, int(32000 * seconds)), dtype=np.float32),
+                       "sample_rate": 32000}
+
+    latent_value = None
+    latent_block = report.get("latent")
+    if latent_block:
+        latent_value = np.load(latent_block["path"])
+    elif report.get("latent_error"):
+        log("潜空间取不回来：" + report["latent_error"])
+
+    audio_files = None
+    if audio_block:
+        audio_files = {"path": audio_block["path"], "rate": int(audio_block["rate"])}
+    _write_mp4(Path(shapes["path"]), frame_width, frame_height, int(shapes["count"]),
+               float(report.get("fps") or H3_FPS), audio_files, output)
+
+    return {"images": images, "audio": audio_value, "latent": latent_value,
+            "width": frame_width, "height": frame_height, "frames": int(shapes["count"]),
+            "timings": report.get("timings") or {}}
+
+
+def _read_progress(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
 def raise_if_interrupted() -> None:

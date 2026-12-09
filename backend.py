@@ -179,12 +179,12 @@ def free_comfy_memory() -> None:
 
 
 def plan_memory(vram_choice: str = "auto", ram_limit_mb: int = 0,
-                reserve_vram_mb: int = 2048, reserve_ram_mb: int = 0) -> dict:
+                reserve_vram_mb: int = 1024, reserve_ram_mb: int = 0) -> dict:
     """按本机硬件算显存预算与内存上限。
 
-    vram_choice 传 auto 时：空闲显存 − 预留(2 GB)，直接给这个精确额度（按 256 MB 向下取整）。
-    以前是取 6/8/12/16/24 档里能装下的最高档，问题是 13.4 GB 空闲算出来 11.4 GB、
-    不够 12GB 档就掉到 8GB，10 秒片单窗要 9.4 GiB 就被逼去分窗了。
+    vram_choice 传 auto 时：总显存的 85%（16 GB 卡约 13.5 GB），再夹在「空闲 − 1 GB」以内，
+    并按 256 MB 向下取整。85% 是给引擎留够算力的量；最后 1 GB 留给桌面/ComfyUI，
+    不至于把显存吃到 15.3 GB 让整机卡。
     ram_limit_mb 传 0 时：可用内存 − 预留（总内存的 15%，夹在 4~8 GB），下限 4 GB。
     结果写进 H3_HOST_PIN_LIMIT_MB，tela 的常驻内存就压在这个值以内。
     """
@@ -199,9 +199,15 @@ def plan_memory(vram_choice: str = "auto", ram_limit_mb: int = 0,
     if vram_choice and vram_choice != "auto":
         vram_arg = vram_choice
     else:
+        # 目标：显存的 85%；但不能超过「当前空闲 − 1 GB」，否则会挤爆显存、靠共享内存换页反而更慢
+        target = int(gpu_total * 0.85) if gpu_total else 0
         usable = max(0, gpu_free - reserve_vram_mb) if gpu_free else 0
-        if usable >= 6 * 1024:
-            vram_arg = "%dmb" % int(usable // 256 * 256)
+        if target and usable:
+            target = min(target, usable)
+        elif not target:
+            target = usable
+        if target >= 6 * 1024:
+            vram_arg = "%dmb" % int(target // 256 * 256)
         else:
             vram_arg = "6gb"
 

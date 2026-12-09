@@ -53,6 +53,12 @@ WINDOW_ROPES = {
     "本窗坐标 local": "local",
     "全局坐标 global": "global",
 }
+# 加速：cuda-graph 是 DiT 静态图（tela 官方称与 eager 完全一致）；spark 是稀疏注意力（更快，画质可能有细微变化）
+SPEED_MODES = {
+    "标准（静态图，推荐）": "graph",
+    "激进（静态图 + 稀疏注意力）": "graph+spark",
+    "兼容优先（都关）": "off",
+}
 LORA_NONE = "不挂 LoRA"
 
 
@@ -487,6 +493,8 @@ class DsaiH3TelaSampler:
             "回读帧数上限": ("INT", {"default": 0, "min": 0, "max": 100000, "step": 1, "tooltip":
                                     "读回 ComfyUI 的画面最多多少帧。0 = 全部读回；内存紧时填小，"
                                     "成片 mp4 仍完整保存。"}),
+            "加速模式": (list(SPEED_MODES), {
+                "tooltip": "标准=静态图（要权重全常驻才生效，流式时 tela 会自己关掉）；激进=再加稀疏注意力；都关=兼容优先。"}),
         }
         return {"required": required, "optional": optional}
 
@@ -518,7 +526,7 @@ class DsaiH3TelaSampler:
                 参考视频1路径="", 参考视频2路径="", 参考视频3路径="",
                 参考音频1路径="", 参考音频2路径="", 参考音频3路径="",
                 模型路径="", 文本编码器路径="", 视频VAE路径="", 音频VAE路径="",
-                LoRA模式="分支 branch（推荐）", 回读帧数上限=0):
+                LoRA模式="分支 branch（推荐）", 回读帧数上限=0, 加速模式="标准（静态图，推荐）"):
         work = Path(tempfile.mkdtemp(prefix="dsai_h3_tela_", dir=str(_temp_root())))
         progress = _comfy_progress()
         try:
@@ -654,6 +662,12 @@ class DsaiH3TelaSampler:
             if need_mb >= 1024:
                 log(f"读回成片预计占 {need_mb / 1024:.1f} GB 内存（{read_frames} 帧）")
 
+            # 加速：cuda-graph 静态图（bit-exact）；spark 稀疏注意力（0.5.x 接受但 help 里不列）
+            speed_mode = SPEED_MODES.get(加速模式, "graph")
+            speed_flags = backend.accel_flags(speed_mode, backend.cached_help(executable))
+            if speed_flags:
+                log("加速参数：" + " ".join(speed_flags))
+
             output = work / "tela_render.mp4"
             # Windows 命令行是 ANSI 编码（中文系统是 CP936），tela 却按 UTF-8 读 argv：
             # 中文提示词直接放命令行会被读成乱码（实测「苹果和叉子」变成了别的画面）。
@@ -677,7 +691,7 @@ class DsaiH3TelaSampler:
                 pictures=pictures, guides=guides, ref_audios=ref_audios,
                 first_frame=first, last_frame=last,
                 window_frames=window_frames, window_overlap=window_overlap,
-                window_blend=window_blend, window_rope=window_rope, **weights,
+                window_blend=window_blend, window_rope=window_rope, speed_flags=speed_flags, **weights,
             )
             if window_frames > 0:
                 count = backend.segment_count(frames, window_frames, window_overlap)

@@ -430,11 +430,11 @@ class DsaiH3TelaSampler:
         # 旧的 LoRA 槽（已弃用，留着是为了老工作流还能跑）。新做法：LoRA 加载器 → LoRA栈。
         for index in (1, 2, 3, 4):
             required.update(_lora_slot(index, loras))
-        # 长视频分窗：0 = 交给 tela 自动（显存不够才分窗）
-        required["窗口帧数"] = ("INT", {"default": 0, "min": 0, "max": 1000, "step": 1, "tooltip":
-                                       "长视频分窗：每窗多少帧。0 = 交给引擎自动（显存不够才分窗）。"})
+        # 长视频分窗：填「分段数量」，每段多少帧由插件按总帧数自动算（0 = 交给引擎）
+        required["分段数量"] = ("INT", {"default": 0, "min": 0, "max": 16, "step": 1, "tooltip":
+                                      "把视频分成几段生成：0=按显存自动；2~16=每段帧数按总帧数÷段数算（17k+5 对齐），重叠自动取 1/4。"})
         required["重叠帧数"] = ("INT", {"default": 0, "min": 0, "max": 500, "step": 1, "tooltip":
-                                       "相邻两窗重叠多少帧，建议窗宽的 1/3~1/2，必须小于窗口帧数。"})
+                                       "相邻两段重叠多少帧；0=自动（每段帧数的 1/4）。必须小于每段帧数。"})
         required["窗口混合"] = (list(WINDOW_BLENDS), {
             "tooltip": "重叠区怎么融合：自动 / 平均 / 固定上一窗 / 热身步进。"})
         required["窗口锚点"] = (list(WINDOW_ROPES), {
@@ -507,7 +507,7 @@ class DsaiH3TelaSampler:
                 LoRA2=LORA_NONE, LoRA2强度=1.0, LoRA2模式="分支 branch（推荐）",
                 LoRA3=LORA_NONE, LoRA3强度=1.0, LoRA3模式="分支 branch（推荐）",
                 LoRA4=LORA_NONE, LoRA4强度=1.0, LoRA4模式="分支 branch（推荐）",
-                窗口帧数=0, 重叠帧数=0, 窗口混合="自动", 窗口锚点="本窗坐标 local",
+                分段数量=0, 重叠帧数=0, 窗口混合="自动", 窗口锚点="本窗坐标 local",
                 首帧=None, 尾帧=None,
                 参考图1=None, 参考图2=None, 参考图3=None,
                 参考图4=None, 参考图5=None, 参考图6=None,
@@ -530,11 +530,6 @@ class DsaiH3TelaSampler:
             sampler_name = SAMPLERS.get(采样器, 采样器)
             vram_choice = VRAM_BUDGETS.get(显存预算, 显存预算)
             audio_arg = AUDIO_MODES.get(声音, "generate")
-            window_frames = int(窗口帧数)
-            window_overlap = int(重叠帧数)
-            window_blend = WINDOW_BLENDS.get(窗口混合, "auto")
-            window_rope = WINDOW_ROPES.get(窗口锚点, "local")
-            backend.validate_window(float(CFG), window_frames, window_overlap)
 
             width = backend.align_dimension(宽)
             height = backend.align_dimension(高)
@@ -605,6 +600,12 @@ class DsaiH3TelaSampler:
                     log(f"参考视频只有 {guide_frames} 帧 → 时长自动改成 {fixed} 帧"
                         f"（{backend.seconds_for_frames(fixed):.2f} 秒）")
                     frames = fixed
+
+            # 分段数量 → 每段帧数/重叠帧数（要等 frames 定下来才算，参考视频可能改写 frames）
+            window_frames, window_overlap, window_blend, window_rope = backend.window_plan(
+                frames, int(分段数量), int(重叠帧数),
+                WINDOW_BLENDS.get(窗口混合, "auto"), WINDOW_ROPES.get(窗口锚点, "local"))
+            backend.validate_window(float(CFG), window_frames, window_overlap)
 
             weights = dict(
                 checkpoint=backend.resolve_weight("diffusion_models", 模型, 模型路径),
@@ -679,7 +680,8 @@ class DsaiH3TelaSampler:
                 window_blend=window_blend, window_rope=window_rope, **weights,
             )
             if window_frames > 0:
-                log(f"长视频分窗：每窗 {window_frames} 帧，重叠 {window_overlap} 帧，"
+                count = backend.segment_count(frames, window_frames, window_overlap)
+                log(f"长视频分窗：分成约 {count} 段，每段 {window_frames} 帧、重叠 {window_overlap} 帧，"
                     f"混合 {window_blend}，锚点 {window_rope}")
             log("命令：" + " ".join(f'"{a}"' if " " in a else a for a in args))
             # tela CLI 不吐百分比，这里只能按「时间 + 阶段」估算：

@@ -1084,7 +1084,7 @@ class VramChoiceTests(unittest.TestCase):
 
 
 class MemoryPlanTests(unittest.TestCase):
-    """自动显存预算：总显存的 85%，但不吃掉最后 1 GB。"""
+    """自动显存预算：峰值按总显存的 85%，扣掉 512 MB CUDA 开销，且不吃掉最后 1 GB。"""
 
     def _plan(self, free_mb, choice="auto", total_mb=16384):
         old_gpu, old_sys = backend.gpu_memory_mb, backend.system_memory_mb
@@ -1095,22 +1095,31 @@ class MemoryPlanTests(unittest.TestCase):
         finally:
             backend.gpu_memory_mb, backend.system_memory_mb = old_gpu, old_sys
 
-    def test_auto_targets_85_percent_of_total(self):
-        # 16 GB 卡、空闲 15.5 GB：85% = 13926 → 13824mb
+    def test_sixteen_gb_card_gets_13_to_14_gb(self):
+        # 16 GB 卡、空闲 15.5 GB：85% = 13926，减 512 = 13414 → 13312mb（约 13.0 GiB）
         plan = self._plan(15500)
-        self.assertEqual(plan["vram"], "13824mb")
+        self.assertEqual(plan["vram"], "13312mb")
+        mb = int(plan["vram"][:-2])
+        self.assertGreaterEqual(mb, 13 * 1024)
+        self.assertLessEqual(mb + backend.ENGINE_OVERHEAD_MB, int(16384 * 0.85))
+
+    def test_eight_gb_card_peaks_under_seven_gb(self):
+        # 8 GB 卡、空闲 7.5 GB：85% = 6963，减 512 = 6451 → 6400mb；加 512 开销 = 6912 MB < 7 GB
+        plan = self._plan(7500, total_mb=8192)
+        self.assertEqual(plan["vram"], "6400mb")
+        peak = int(plan["vram"][:-2]) + backend.ENGINE_OVERHEAD_MB
+        self.assertLessEqual(peak, 7 * 1024, "8 GB 卡的峰值必须 ≤ 7 GB")
+
+    def test_twelve_gb_card_stays_under_85_percent(self):
+        plan = self._plan(11500, total_mb=12288)
+        peak = int(plan["vram"][:-2]) + backend.ENGINE_OVERHEAD_MB
+        self.assertLessEqual(peak, int(12288 * 0.85))
 
     def test_auto_never_eats_the_last_gigabyte(self):
         # 空闲 13.4 GB：85% 是 13.9，但只许用到 13.4-1=12.4 → 12544mb
         plan = self._plan(13721)
         self.assertEqual(plan["vram"], "12544mb")
         self.assertLessEqual(int(plan["vram"][:-2]), 13721 - 1024)
-
-    def test_auto_is_about_85_percent_not_a_tier(self):
-        plan = self._plan(15500)
-        mb = int(plan["vram"][:-2])
-        self.assertGreaterEqual(mb, 13 * 1024, "16G 卡上要能给到 13 GB 以上")
-        self.assertLessEqual(mb, int(16384 * 0.85))
 
     def test_tiny_free_vram_falls_back_to_six_gb(self):
         plan = self._plan(4096)           # 空闲−1GB 只有 3 GB，不够 6 GB

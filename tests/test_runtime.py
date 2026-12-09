@@ -546,13 +546,14 @@ class NodeExecuteTests(unittest.TestCase):
         self.assertNotIn("args", self.calls)
 
     def test_mp4_is_saved_into_output_dir(self):
-        images, audio, mp4 = self._run()
+        images, audio, mp4, latent = self._run()
         path = Path(mp4)
         self.assertTrue(path.is_file(), "成片必须真的落盘")
         self.assertEqual(path.parent, self.root / "output")
         self.assertTrue(path.name.startswith("h3_tela_"))
         self.assertEqual(tuple(images.shape), (2, 4, 4, 3))
         self.assertEqual(audio["sample_rate"], 44100)
+        self.assertIsNone(latent, "命令行模式拿不到潜空间")
 
     def test_two_loras_reach_the_command(self):
         self._run(LoRA1="a.safetensors", LoRA2="b.safetensors",
@@ -797,17 +798,151 @@ class NodeExecuteTests(unittest.TestCase):
             "参考视频1路径", "参考视频2路径", "参考视频3路径",
             "参考音频1路径", "参考音频2路径", "参考音频3路径",
             "模型路径", "文本编码器路径", "视频VAE路径", "音频VAE路径",
-            "LoRA模式", "回读帧数上限", "加速模式", "参考剪枝"])
-        self.assertEqual(len(widgets) + len(spec["required"]), 46)
+            "LoRA模式", "回读帧数上限", "加速模式", "参考剪枝", "潜空间降噪"])
+        self.assertEqual(len(widgets) + len(spec["required"]), 47)
         self.assertEqual(optional["参考视频1"][0], "VIDEO")
         self.assertEqual(optional["参考音频1"][0], "AUDIO")
         self.assertEqual(optional["LoRA栈"][0], "LORA_STACK")
+        self.assertEqual(optional["H3 Latent"][0], "LATENT")
         for index in range(1, 10):
             self.assertEqual(optional[f"参考图{index}"][0], "IMAGE")
         self.assertNotIn("参考 ref", list(self.nodes.LORA_MODES))
+        self.assertEqual(self.nodes.DsaiH3TelaSampler.RETURN_TYPES,
+                         ("IMAGE", "AUDIO", "STRING", "LATENT"))
+        self.assertEqual(self.nodes.DsaiH3TelaSampler.RETURN_NAMES[-1], "video_latent")
+
+
+class LatentBridgeTests(unittest.TestCase):
+    """H3 Latent 输入 / video_latent 输出的纯函数部分（不碰显存、不碰引擎）。"""
+
+    def setUp(self):
+        self.nodes = sys.modules["dsai_h3_tela.nodes"]
+        self.old_log = self.nodes.log
+        self.nodes.log = lambda *a, **k: None
+        self.tmp = _scratch()
+        self.work = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.nodes.log = self.old_log
+        shutil.rmtree(self.tmp.name, ignore_errors=True)
+
+    def _latent(self, t=2, h=8, w=8, batch=1):
+        import torch
+        return {"samples": torch.zeros(batch, 24, t, h, w, dtype=torch.float32)}
+
+    def test_video_latent_is_accepted(self):
+        import torch
+        video = self.nodes._split_h3_latent(self._latent())
+        self.assertEqual(tuple(video.shape), (1, 24, 2, 8, 8))
+        self.assertEqual(video.dtype, torch.float32)
+        self.assertTrue(video.is_contiguous())
+
+    def test_four_dimensional_latent_is_accepted(self):
+        import torch
+        value = {"samples": torch.zeros(24, 7, 6, 4, dtype=torch.float32)}
+        video = self.nodes._split_h3_latent(value)
+        self.assertEqual(tuple(video.shape), (1, 24, 7, 6, 4))
+
+    def test_nested_av_latent_uses_the_video_part(self):
+        import torch
+
+        class Nested:
+            tensors = (torch.zeros(1, 24, 2, 8, 8), torch.zeros(1, 32, 2, 10))
+
+        video = self.nodes._split_h3_latent({"samples": Nested()})
+        self.assertEqual(tuple(video.shape), (1, 24, 2, 8, 8))
+
+    def test_batch_keeps_only_the_first(self):
+        video = self.nodes._split_h3_latent(self._latent(batch=3))
+        self.assertEqual(tuple(video.shape), (1, 24, 2, 8, 8))
+
+    def test_wrong_channel_count_is_explained(self):
+        import torch
+        with self.assertRaises(backend.TelaError) as ctx:
+            self.nodes._split_h3_latent({"samples": torch.zeros(1, 16, 2, 8, 8)})
+        self.assertIn("24", str(ctx.exception))
+
+    def test_bad_temporal_length_is_explained(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self.nodes._split_h3_latent(self._latent(t=3))
+        self.assertIn("5×n+2", str(ctx.exception))
+
+    def test_missing_samples_is_explained(self):
+        with self.assertRaises(backend.TelaError):
+            self.nodes._split_h3_latent({"noise_mask": None})
+
+    def test_canvas_file_uses_tela_layout_and_geometry(self):
+        from safetensors.torch import load_file
+
+        result = self.nodes._write_latent_canvas(self._latent(t=7, h=6, w=4), self.work, 0.4)
+        stored = load_file(str(result["path"]))
+        self.assertEqual(list(stored), ["video"])
+        self.assertEqual(tuple(stored["video"].shape), (24, 7, 6, 4))
+        self.assertEqual(result["denoise"], 0.4)
+        self.assertEqual((result["width"], result["height"]), (64, 96))
+        self.assertEqual(result["frames"], 22)          # (7-2)//5*17+5
+
+    def test_denoise_one_is_rejected(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self.nodes._write_latent_canvas(self._latent(), self.work, 1.0)
+        self.assertIn("小于 1.0", str(ctx.exception))
+
+    def test_denoise_is_clamped_to_a_usable_range(self):
+        result = self.nodes._write_latent_canvas(self._latent(), self.work, 0.0)
+        self.assertEqual(result["denoise"], 0.01)
+
+
+class EngineOptionTests(unittest.TestCase):
+    """把 argv 翻成原生接口的 key=value，别把 -o / 提示词 / 尺寸带进引擎参数。"""
+
+    def test_prompt_output_and_geometry_are_stripped(self):
+        argv = ["tela.exe", "render", "--checkpoint", "c.safetensors", "--prompt", "a cat",
+                "--width", "832", "--height", "480", "--frames", "73", "--seed", "1",
+                "--cfg", "1", "--steps", "5", "--sampler", "lcm", "-o", "out.mp4"]
+        options, refs = backend.cli_to_engine_options(argv)
+        self.assertEqual(refs, [])
+        self.assertNotIn("prompt=a cat", options)
+        self.assertIn("checkpoint=c.safetensors", options)
+        self.assertIn("steps=5", options)
+        self.assertIn("sampler=lcm", options)
+        self.assertFalse([o for o in options if o.startswith(("width=", "height=", "frames=", "seed=", "cfg="))])
+
+    def test_repeated_flags_are_kept_in_order(self):
+        argv = ["tela.exe", "render", "--lora", "a:1:branch", "--lora", "b:0.5:branch",
+                "--ref", "p1.png", "--ref", "v1.mp4", "--ref", "a1.wav"]
+        options, refs = backend.cli_to_engine_options(argv)
+        self.assertEqual([o for o in options if o.startswith("lora=")],
+                         ["lora=a:1:branch", "lora=b:0.5:branch"])
+        self.assertEqual(refs, ["p1.png", "v1.mp4", "a1.wav"])
+
+    def test_flags_without_value_become_on(self):
+        options, _ = backend.cli_to_engine_options(["tela.exe", "render", "--facefix"])
+        self.assertIn("facefix=on", options)
+
+    def test_refs_are_split_by_extension(self):
+        pictures, guides, audios = backend.split_refs(["p.png", "a.mp4", "b.wav", "c.webp"])
+        self.assertEqual(pictures, ["p.png", "c.webp"])
+        self.assertEqual(guides, ["a.mp4"])
+        self.assertEqual(audios, ["b.wav"])
+
+    def test_unknown_reference_extension_is_rejected(self):
+        with self.assertRaises(backend.TelaError):
+            backend.split_refs(["weird.xyz"])
+
+    def test_native_library_is_looked_up_next_to_the_exe(self):
+        with _scratch() as tmp:
+            bin_dir = Path(tmp.name) / "bin"
+            bin_dir.mkdir()
+            exe = bin_dir / "tela.exe"
+            exe.write_bytes(b"stub")
+            self.assertFalse(backend.native_available(exe))
+            (bin_dir / "h3.dll").write_bytes(b"stub")
+            self.assertTrue(backend.native_available(exe))
+            self.assertEqual(backend.native_library(exe).name, "h3.dll")
 
 
 class LoraLoaderTests(unittest.TestCase):
+
     def setUp(self):
         self.nodes = sys.modules["dsai_h3_tela.nodes"]
         self.old_resolve = backend.resolve_lora

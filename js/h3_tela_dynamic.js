@@ -192,14 +192,14 @@ function applyDomTooltips(node) {
   }
 }
 
-// 「分段数量 = 0（自动）」时，重叠帧/混合/锚点根本不会传给 tela（分窗由引擎决定），
+// 「分段数量 = 1（不分段）」时，重叠帧/混合/锚点根本不会传给 tela（分窗由引擎决定），
 // 还摆着能填会误导人。这里直接置灰（ComfyUI 会把 disabled 的控件画成半透明、也点不到）。
 function applyWindowWidgets(node) {
   if (node.type !== SAMPLER) return;
   const find = (name) => (node.widgets || []).find((w) => w.name === name);
   const frames = find("分段数量");
   const value = frames ? String(frames.value ?? "").trim() : "";
-  const auto = value === "" || Number(value) <= 0;
+  const auto = value === "" || Number(value) <= 1;
   let changed = false;
   for (const name of ["重叠帧数", "窗口混合", "窗口锚点"]) {
     const widget = find(name);

@@ -56,6 +56,56 @@ def frames_for_seconds(seconds: float) -> int:
     return align_frames(int(round(float(seconds) * H3_FPS)))
 
 
+def window_from_segments(frames: int, segments: int) -> tuple[int, int]:
+    """按「总帧数 + 分段数量」算每段的窗口帧数和重叠帧数。
+
+    每段大约 frames / segments 帧，向上取到 17k+5（tela 只认这个步长），最少 22 帧；
+    重叠由「段数 × 每段帧数 − 总帧数」均摊到各段接缝上，再夹在 8..每段帧数-1，
+    这样实际跑的段数就约等于填的分段数量。
+    segments < 2 时返回 (0, 0)，表示交给引擎自己决定分窗。
+    """
+    frames = max(0, int(frames))
+    segments = max(0, int(segments))
+    if segments < 2 or frames <= 0:
+        return 0, 0
+    per = -(-frames // segments)                # 向上取整
+    window = align_frames(max(22, per))
+    window = max(22, min(window, frames))
+    if window >= frames:
+        return frames, 0
+    overlap = (segments * window - frames) // max(1, segments - 1)
+    overlap = max(8, min(overlap, window - 1))
+    overlap = min(overlap, max(0, frames - 22))
+    return window, max(0, overlap)
+
+
+def window_plan(frames: int, segments: int, overlap: int,
+                blend: str = "auto", rope: str = "local") -> tuple[int, int, str, str]:
+    """把「分段数量」翻译成 tela 的分窗参数。
+
+    segments < 2：返回 (0, 0, ...)，插件不传 --window-*，由引擎按显存自己决定。
+    否则按总帧数算每段帧数；重叠填了就用填的（夹在 0..每段帧数-1），没填用自动值。
+    """
+    frames = max(0, int(frames))
+    segments = max(0, int(segments))
+    if segments < 2:
+        return 0, 0, blend, rope
+    window, auto_overlap = window_from_segments(frames, segments)
+    value = int(overlap) if overlap else 0
+    value = value if value > 0 else auto_overlap
+    value = max(0, min(value, window - 1))
+    return window, value, blend, rope
+
+
+def segment_count(frames: int, window: int, overlap: int) -> int:
+    """按窗口帧数/重叠帧数算实际会跑几段（日志用）。"""
+    frames, window, overlap = max(0, int(frames)), max(1, int(window)), max(0, int(overlap))
+    if window >= frames:
+        return 1
+    stride = max(1, window - overlap)
+    return 1 + -(-(frames - window) // stride)
+
+
 def seconds_for_frames(frames: int) -> float:
     return frames / H3_FPS
 

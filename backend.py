@@ -18,6 +18,10 @@ H3_FPS = 24
 MAX_REFERENCE_IMAGES = 9
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+# 自动显存预算：峰值按总显存的 85% 算（8 GB 卡 ≈ 6.96 GB，16 GB 卡 ≈ 13.9 GB），
+# 其中 512 MB 是 CUDA 上下文/分配器的固定开销，剩下的额度才交给引擎。
+AUTO_VRAM_SHARE = 0.85
+ENGINE_OVERHEAD_MB = 512
 MB = 1024 * 1024
 
 
@@ -199,15 +203,14 @@ def plan_memory(vram_choice: str = "auto", ram_limit_mb: int = 0,
     if vram_choice and vram_choice != "auto":
         vram_arg = vram_choice
     else:
-        # 目标：显存的 85%；但不能超过「当前空闲 − 1 GB」，否则会挤爆显存、靠共享内存换页反而更慢
-        target = int(gpu_total * 0.85) if gpu_total else 0
-        usable = max(0, gpu_free - reserve_vram_mb) if gpu_free else 0
-        if target and usable:
-            target = min(target, usable)
-        elif not target:
-            target = usable
-        if target >= 6 * 1024:
-            vram_arg = "%dmb" % int(target // 256 * 256)
+        # 峰值目标：总显存 × 85%（8 GB 卡 ≈ 6.96 GB、16 GB 卡 ≈ 13.9 GB），
+        # 先扣掉 512 MB 的 CUDA 上下文开销，剩下的才是引擎预算。
+        budget = max(0, int(gpu_total * AUTO_VRAM_SHARE) - ENGINE_OVERHEAD_MB) if gpu_total else 0
+        if gpu_free:
+            usable = max(0, gpu_free - reserve_vram_mb)   # 留 1 GB 给桌面
+            budget = min(budget, usable) if budget else usable
+        if budget >= 6 * 1024:
+            vram_arg = "%dmb" % int(budget // 256 * 256)
         else:
             vram_arg = "6gb"
 
@@ -254,9 +257,13 @@ def readback_budget_mb(plan: dict) -> int:
 
 
 def describe_plan(plan: dict) -> str:
-    return (f"显存预算 {plan['vram']}（空闲 {plan['gpu_free_mb'] / 1024:.1f} / "
+    text = (f"显存预算 {plan['vram']}（空闲 {plan['gpu_free_mb'] / 1024:.1f} / "
             f"{plan['gpu_total_mb'] / 1024:.1f} GB），常驻内存上限 {plan['ram_cap_mb'] / 1024:.1f} GB"
             f"（可用 {plan['ram_avail_mb'] / 1024:.1f} / {plan['ram_total_mb'] / 1024:.1f} GB）")
+    if str(plan.get("vram", "")).endswith("mb") and plan.get("gpu_total_mb"):
+        peak = min(int(plan["gpu_total_mb"] * AUTO_VRAM_SHARE), plan["gpu_free_mb"] or 0)
+        text += f"；峰值约 {peak / 1024:.1f} GB（总显存的 {AUTO_VRAM_SHARE:.0%}，留 512 MB 给 CUDA 上下文）"
+    return text
 
 
 def validate_window(cfg: float, window_frames: int, window_overlap: int) -> None:

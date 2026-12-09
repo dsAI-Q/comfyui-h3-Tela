@@ -446,7 +446,7 @@ class NodeExecuteTests(unittest.TestCase):
             return path
 
         patch(self.nodes, "_output_root", fake_output_root)
-        patch(self.nodes, "ensure_runtime", lambda force_update=False: Path("tela.exe"))
+        patch(self.nodes, "ensure_runtime", lambda force_update=False, progress=None: Path("tela.exe"))
         patch(self.nodes, "read_identity", lambda exe, timeout=15: ("9.9.9", 4))
         patch(self.nodes, "log", lambda *a, **k: None)
         patch(self.nodes, "_comfy_progress", lambda: None)

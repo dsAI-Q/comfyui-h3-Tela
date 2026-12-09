@@ -998,6 +998,40 @@ class EngineOptionTests(unittest.TestCase):
             self.assertEqual(backend.native_library(exe).name, "h3.dll")
 
 
+class ArchivePlanTests(unittest.TestCase):
+    """半截包不能被当成「已下载」：以前只判断文件存不存在，264 MB 的残包会直接去校验然后报错。"""
+
+    def setUp(self):
+        self.runtime = sys.modules["dsai_h3_tela.runtime"]
+
+    def test_complete_archive_is_reused(self):
+        self.assertEqual(self.runtime._archive_plan(True, 629624367, 629624367), "skip")
+
+    def test_partial_archive_resumes_instead_of_failing(self):
+        self.assertEqual(self.runtime._archive_plan(False, 264 * 1024 * 1024, 629624367), "resume")
+
+    def test_corrupt_full_size_archive_is_redownloaded(self):
+        self.assertEqual(self.runtime._archive_plan(False, 629624367, 629624367), "fresh")
+
+    def test_zero_byte_archive_is_redownloaded(self):
+        self.assertEqual(self.runtime._archive_plan(False, 0, 629624367), "fresh")
+
+    def test_unknown_total_redownloads(self):
+        self.assertEqual(self.runtime._archive_plan(False, 264 * 1024 * 1024, 0), "fresh")
+
+    def test_truncated_zip_is_detected_as_incomplete(self):
+        with _scratch() as tmp:
+            folder = Path(tmp.name)
+            full = folder / "full.zip"
+            with zipfile.ZipFile(full, "w") as package:
+                package.writestr("bin/tela.exe", b"x" * 5000)
+            blob = full.read_bytes()
+            half = folder / "half.zip"
+            half.write_bytes(blob[: len(blob) // 2])
+            self.assertTrue(self.runtime._looks_complete(full))
+            self.assertFalse(self.runtime._looks_complete(half))
+
+
 class ParallelDownloadTests(unittest.TestCase):
     """分段下载的区间计算：必须首尾相接、不重叠、不越界，续传时只下剩下的。"""
 

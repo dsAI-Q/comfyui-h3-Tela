@@ -713,7 +713,7 @@ class NodeExecuteTests(unittest.TestCase):
             "声音", "模型", "文本编码器", "视频VAE", "音频VAE",
             "LoRA1", "LoRA1强度", "LoRA1模式", "LoRA2", "LoRA2强度", "LoRA2模式",
             "LoRA3", "LoRA3强度", "LoRA3模式", "LoRA4", "LoRA4强度", "LoRA4模式",
-            "窗口帧数", "重叠帧数", "窗口混合", "窗口锚点", "种子"])
+            "分段数量", "重叠帧数", "窗口混合", "窗口锚点", "种子"])
         optional = spec["optional"]
 
         def is_widget(cfg):
@@ -999,8 +999,8 @@ class BlankValueTests(unittest.TestCase):
         self.assertEqual(inputs["LoRA3"], self.nodes.LORA_NONE)
 
     def test_blank_numbers_fall_back_to_the_default(self):
-        inputs, _ = self._clean({"步数": "", "CFG": None, "种子": "  ", "窗口帧数": "None"})
-        self.assertEqual(inputs, {"步数": 5, "CFG": 1.0, "种子": -1, "窗口帧数": 0})
+        inputs, _ = self._clean({"步数": "", "CFG": None, "种子": "  ", "分段数量": "None"})
+        self.assertEqual(inputs, {"步数": 5, "CFG": 1.0, "种子": -1, "分段数量": 0})
 
     def test_blank_single_line_text_falls_back_to_the_default(self):
         inputs, _ = self._clean({"模型路径": None, "参考视频1路径": "None"})
@@ -1083,7 +1083,50 @@ class VramChoiceTests(unittest.TestCase):
         self.assertEqual(options[0], "自动（按空闲显存算）", "自动仍在第一项，老工作流不受影响")
 
 
+class WindowSegmentTests(unittest.TestCase):
+    """分段数量 → 每段帧数/重叠帧数（按总帧数自动算）。"""
+
+    def test_five_segments_ten_seconds(self):
+        window, overlap = backend.window_from_segments(328, 5)
+        self.assertEqual(window, 73)
+        self.assertLess(overlap, window)
+        self.assertGreaterEqual(overlap, 8)
+        self.assertEqual(backend.segment_count(328, window, overlap), 5)
+
+    def test_three_segments(self):
+        window, overlap = backend.window_from_segments(240, 3)
+        self.assertEqual(window % 17, 5)
+        self.assertLess(overlap, window)
+        self.assertEqual(backend.segment_count(240, window, overlap), 3)
+
+    def test_segments_below_two_means_auto(self):
+        self.assertEqual(backend.window_from_segments(328, 1), (0, 0))
+        self.assertEqual(backend.window_from_segments(328, 0), (0, 0))
+
+    def test_window_never_exceeds_total(self):
+        window, overlap = backend.window_from_segments(22, 8)
+        self.assertLessEqual(window, 22)
+        self.assertLess(overlap, window)
+
+    def test_plan_passes_blend_and_rope(self):
+        window, overlap, blend, rope = backend.window_plan(328, 5, 0, "热身 warmup", "全局坐标 global")
+        self.assertEqual(window, 73)
+        self.assertGreater(overlap, 0)
+        self.assertEqual(blend, "热身 warmup")
+        self.assertEqual(rope, "全局坐标 global")
+
+    def test_manual_overlap_wins_but_is_clamped(self):
+        window, overlap, _, _ = backend.window_plan(328, 5, 30, "自动", "本窗坐标 local")
+        self.assertEqual(overlap, 30)
+        window2, overlap2, _, _ = backend.window_plan(328, 5, 999, "自动", "本窗坐标 local")
+        self.assertLess(overlap2, window2)
+
+    def test_auto_mode_has_no_window_args(self):
+        self.assertEqual(backend.window_plan(328, 0, 0), (0, 0, "auto", "local"))
+
+
 class MemoryPlanTests(unittest.TestCase):
+
     """自动显存预算：峰值按总显存的 85%，扣掉 512 MB CUDA 开销，且不吃掉最后 1 GB。"""
 
     def _plan(self, free_mb, choice="auto", total_mb=16384):

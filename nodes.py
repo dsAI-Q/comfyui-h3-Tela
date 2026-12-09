@@ -431,8 +431,8 @@ class DsaiH3TelaSampler:
         for index in (1, 2, 3, 4):
             required.update(_lora_slot(index, loras))
         # 长视频分窗：填「分段数量」，每段多少帧由插件按总帧数自动算（0 = 交给引擎）
-        required["分段数量"] = ("INT", {"default": 0, "min": 0, "max": 16, "step": 1, "tooltip":
-                                      "把视频分成几段生成：0=按显存自动；2~16=每段帧数按总帧数÷段数算（17k+5 对齐），重叠自动取 1/4。"})
+        required["分段数量"] = ("INT", {"default": 1, "min": 0, "max": 16, "step": 1, "tooltip":
+                                      "把视频分成几段生成：1=不分段；2~16=每段帧数按总帧数÷段数算（17k+5 对齐），重叠自动均摊。"})
         required["重叠帧数"] = ("INT", {"default": 0, "min": 0, "max": 500, "step": 1, "tooltip":
                                        "相邻两段重叠多少帧；0=自动（每段帧数的 1/4）。必须小于每段帧数。"})
         required["窗口混合"] = (list(WINDOW_BLENDS), {
@@ -507,7 +507,7 @@ class DsaiH3TelaSampler:
                 LoRA2=LORA_NONE, LoRA2强度=1.0, LoRA2模式="分支 branch（推荐）",
                 LoRA3=LORA_NONE, LoRA3强度=1.0, LoRA3模式="分支 branch（推荐）",
                 LoRA4=LORA_NONE, LoRA4强度=1.0, LoRA4模式="分支 branch（推荐）",
-                分段数量=0, 重叠帧数=0, 窗口混合="自动", 窗口锚点="本窗坐标 local",
+                分段数量=1, 重叠帧数=0, 窗口混合="自动", 窗口锚点="本窗坐标 local",
                 首帧=None, 尾帧=None,
                 参考图1=None, 参考图2=None, 参考图3=None,
                 参考图4=None, 参考图5=None, 参考图6=None,

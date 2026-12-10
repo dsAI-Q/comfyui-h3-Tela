@@ -762,8 +762,19 @@ class DsaiH3TelaSampler:
                         "选了 codec 参考剪枝，但 models/loras 里没有 CodecOPSD 的 LoRA。"
                         "下载 codecopsd_minimax_h3_ref2va.safetensors 放到 models/loras 再来："
                         "https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA")
-                requested.append((codec_lora, 1.0, "ref"))
-                log("参考剪枝：codec（自动挂 " + codec_lora.name + " :ref）")
+                # 用户可能已经把这个 LoRA 放在普通 LoRA 槽里（fold/branch）。同一个文件只能挂一次，
+                # 而去重是先到先得：留着槽里那条，插件补的 :ref 会被顶掉，引擎就报「缺 :ref LoRA」。
+                # 所以把它从槽里摘出来，改成 :ref 挂法（强度沿用用户填的）。
+                same = [entry for entry in requested if Path(entry[0]) == codec_lora]
+                if same:
+                    requested = [entry for entry in requested if Path(entry[0]) != codec_lora]
+                    strength = same[0][1]
+                    log(f"参考剪枝 codec：{codec_lora.name} 原来在 LoRA 槽里按「{same[0][2]}」挂，"
+                        f"现在改成 :ref（强度 {strength:g}）；这个 LoRA 不用再单独放槽里。")
+                else:
+                    strength = 1.0
+                requested.append((codec_lora, float(strength), "ref"))
+                log("参考剪枝：codec（挂 " + codec_lora.name + " :ref）")
             elif ref_mode == "pcrg":
                 if len(guides) >= 2:
                     raise backend.TelaError(

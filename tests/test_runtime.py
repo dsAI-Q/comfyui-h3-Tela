@@ -545,6 +545,34 @@ class NodeExecuteTests(unittest.TestCase):
         self.assertIn("分窗", str(ctx.exception))
         self.assertNotIn("args", self.calls)
 
+    def test_codec_lora_in_a_normal_slot_is_switched_to_ref(self):
+        """用户把这个 LoRA 放进普通槽（fold）时，插件补的 :ref 不能被去重顶掉。"""
+        self.old[(backend, "find_codecopsd_lora")] = backend.find_codecopsd_lora
+        # 真实场景：找到的就是槽里选的那个文件
+        backend.find_codecopsd_lora = lambda: Path("codecopsd_minimax_h3_ref2va (1).safetensors")
+        try:
+            self._run(参考剪枝="codec（H.264 剪枝，要 LoRA）",
+                      LoRA1="codecopsd_minimax_h3_ref2va (1).safetensors", LoRA1强度=0.7)
+        finally:
+            backend.find_codecopsd_lora = self.old.pop((backend, "find_codecopsd_lora"))
+        argv = self.calls["args"]
+        specs = [a for i, a in enumerate(argv) if i and argv[i - 1] == "--lora"]
+        codec = [s for s in specs if "codecopsd" in s.lower()]
+        self.assertEqual(len(codec), 1, f"这个 LoRA 只能挂一次，实际：{specs}")
+        self.assertTrue(codec[0].endswith(":0.7:ref"), f"应该是 :ref 挂法且沿用 0.7 强度，实际：{codec[0]}")
+        self.assertNotIn(":fold", codec[0])
+        self.assertNotIn(":branch", codec[0])
+
+    def test_merge_prefers_ref_for_the_same_file(self):
+        path = Path("codecopsd_minimax_h3_ref2va.safetensors")
+        merged = backend.merge_loras([(path, 0.7, "fold"), (path, 1.0, "ref")])
+        self.assertEqual(merged, [(path, 1.0, "ref")])
+
+    def test_merge_keeps_the_first_when_no_ref(self):
+        a, b = Path("a.safetensors"), Path("b.safetensors")
+        self.assertEqual(backend.merge_loras([(a, 1.0, "branch"), (a, 0.5, "fold"), (b, 1.0, "branch")]),
+                         [(a, 1.0, "branch"), (b, 1.0, "branch")])
+
     def test_mp4_is_saved_into_output_dir(self):
         images, audio, mp4, latent = self._run()
         path = Path(mp4)
@@ -1066,6 +1094,61 @@ class ParallelDownloadTests(unittest.TestCase):
     def test_worker_count_is_bounded(self):
         self.assertGreaterEqual(self.runtime.PARALLEL_CONNECTIONS, 2)
         self.assertLessEqual(self.runtime.PARALLEL_CONNECTIONS, 8)
+
+
+class ChinesePathTests(unittest.TestCase):
+    """原生接口按 ANSI 打开文件：中文目录里的 LoRA 会被报 `LoRA not found`，
+    所以要给引擎一个纯英文别名（同盘硬链接，不复制数据）。"""
+
+    def setUp(self):
+        self.tmp = _scratch()
+        self.root = Path(self.tmp.name)
+        self.work = self.root / "work"
+        self.work.mkdir()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp.name, ignore_errors=True)
+
+    def _chinese_file(self, name="taomate.safetensors", blob=b"x" * 4096):
+        folder = self.root / "模型" / "加速"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_bytes(blob)
+        return path
+
+    def test_chinese_lora_path_gets_an_ascii_alias(self):
+        source = self._chinese_file()
+        options = backend._ascii_option_paths([f"lora={source}:1:branch"], self.work)
+        self.assertEqual(len(options), 1)
+        key, _, value = options[0].partition("=")
+        self.assertEqual(key, "lora")
+        self.assertTrue(value.endswith(":1:branch"), value)
+        alias = Path(value[: -len(":1:branch")])
+        self.assertTrue(alias.is_file())
+        self.assertEqual(alias.read_bytes(), source.read_bytes(), "别名必须是同一份数据")
+        self.assertTrue(str(alias).isascii(), "交给引擎的路径必须全是英文")
+
+    def test_ascii_paths_are_left_alone(self):
+        plain = self.root / "pika.safetensors"
+        plain.write_bytes(b"y" * 128)
+        self.assertEqual(backend._ascii_option_paths([f"lora={plain}:0.7:ref"], self.work),
+                         [f"lora={plain}:0.7:ref"])
+
+    def test_non_path_options_are_left_alone(self):
+        options = ["steps=4", "sampler=euler", "spark=on"]
+        self.assertEqual(backend._ascii_option_paths(options, self.work), options)
+
+    def test_missing_file_is_left_alone(self):
+        ghost = self.root / "模型" / "nope.safetensors"
+        self.assertEqual(backend._ascii_option_paths([f"lora={ghost}:1:branch"], self.work),
+                         [f"lora={ghost}:1:branch"])
+
+    def test_lora_spec_suffix_is_kept(self):
+        self.assertEqual(backend._split_lora_option("D:/a/b:1:fold"), ("D:/a/b", ":1:fold"))
+        self.assertEqual(backend._split_lora_option("D:/a/b"), ("D:/a/b", ""))
+        self.assertEqual(backend._split_lora_option("D:/a/b:0.7:ref"), ("D:/a/b", ":0.7:ref"))
+        # 不是挂法后缀就别乱拆
+        self.assertEqual(backend._split_lora_option("D:/a/b:1:weird"), ("D:/a/b:1:weird", ""))
 
 
 class LoraLoaderTests(unittest.TestCase):

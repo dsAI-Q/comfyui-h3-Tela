@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -580,15 +581,24 @@ def find_codecopsd_lora() -> Path | None:
 
 
 def merge_loras(entries) -> list[tuple[Path, float, str]]:
-    """同一个文件只挂一次；强度 0 当作没挂（省显存也省一次加载）。"""
+    """同一个文件只挂一次；强度 0 当作没挂（省显存也省一次加载）。
+
+    重复时 :ref 优先：codec 参考剪枝要求这个 LoRA 必须是 :ref 挂法，
+    要是被前面那条 fold/branch 顶掉，引擎会直接报「缺 :ref LoRA」。
+    """
     merged: list[tuple[Path, float, str]] = []
     for path, strength, kind in entries:
         if float(strength) <= 0:
             continue
         path = Path(path)
-        if any(existing == path for existing, _, _ in merged):
-            continue
-        merged.append((path, float(strength), kind))
+        for index, (existing, _strength, existing_kind) in enumerate(merged):
+            if existing != path:
+                continue
+            if kind == "ref" and existing_kind != "ref":
+                merged[index] = (path, float(strength), kind)
+            break
+        else:
+            merged.append((path, float(strength), kind))
     return merged
 
 
@@ -967,6 +977,86 @@ def _write_mp4(frames_bin: Path, width: int, height: int, frames: int, fps: floa
         raise TelaError("把画面封装成 mp4 失败：" + result.stderr.decode("utf-8", "replace")[:400])
 
 
+_PATH_OPTION_KEYS = ("checkpoint", "text-encoder", "video-vae", "video-vae-decode", "audio-vae",
+                     "canvas", "first-frame", "last-frame", "dwd-adapter", "mask", "preset", "lora")
+_LORA_KINDS = ("fold", "branch", "ref")
+
+
+def _split_lora_option(value: str) -> tuple[str, str]:
+    """把 `路径:强度:挂法` 拆成 (路径, 后缀)；路径里的盘符冒号不受影响（从右往左拆）。"""
+    parts = value.rsplit(":", 2)
+    if len(parts) == 3 and parts[2] in _LORA_KINDS:
+        try:
+            float(parts[1])
+        except ValueError:
+            return value, ""
+        return parts[0], f":{parts[1]}:{parts[2]}"
+    return value, ""
+
+
+def _ascii_asset_dir(work: Path) -> Path:
+    """英文别名的落脚目录：必须整条路径都是 ASCII，否则引擎照样读不到。"""
+    candidates = [work / "ascii_assets", Path(tempfile.gettempdir()) / "dsai_h3_tela_ascii"]
+    system_root = os.environ.get("SystemRoot") or os.environ.get("windir")
+    if system_root:
+        candidates.append(Path(system_root) / "Temp" / "dsai_h3_tela_ascii")
+    for candidate in candidates:
+        if not str(candidate.resolve() if candidate.exists() else candidate).isascii():
+            continue
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            return candidate
+        except OSError:
+            continue
+    raise TelaError(
+        "模型/临时目录路径里有中文，原生接口读不了，又找不到纯英文的临时目录。"
+        "请把 ComfyUI 装到英文目录，或设环境变量 H3_TELA_CLI=1 改用命令行模式。")
+
+
+def _ascii_alias(path: Path, work: Path) -> Path:
+    """给非 ASCII 路径做一个纯英文别名。
+
+    原生接口（h3.dll）内部按 ANSI 打开文件，中文目录（比如 `loras\\H3\\加速`）会变成乱码 → `LoRA not found`。
+    同盘用硬链接（瞬时、不占空间），跨盘才真复制。别名放在临时目录里，跑完随工作目录一起删。
+    """
+    alias_dir = _ascii_asset_dir(work)
+    digest = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:12]
+    alias = alias_dir / f"asset_{digest}{path.suffix.lower()}"
+    if alias.is_file() and alias.stat().st_size == path.stat().st_size:
+        return alias
+    try:
+        os.link(path, alias)                      # 同盘硬链接：不复制数据
+    except OSError:
+        try:
+            os.link(path, alias)
+        except OSError:
+            shutil.copy2(path, alias)             # 跨盘只能复制
+            log(f"路径含中文且不在同一个盘，已复制一份临时副本：{path.name}")
+    return alias
+
+
+def _ascii_option_paths(options: list[str], work: Path) -> list[str]:
+    """把引擎参数里的非 ASCII 文件路径换成纯英文别名（原生接口读不了中文路径）。"""
+    result: list[str] = []
+    for option in options:
+        key, sep, value = option.partition("=")
+        if not sep or key not in _PATH_OPTION_KEYS or not value:
+            result.append(option)
+            continue
+        if key == "lora":
+            raw, suffix = _split_lora_option(value)
+        else:
+            raw, suffix = value, ""
+        path = Path(raw)
+        if str(path).isascii() or not path.is_file():
+            result.append(option)
+            continue
+        alias = _ascii_alias(path, work)
+        log(f"路径含中文，已给引擎一个英文别名：{path.name} → {alias.name}")
+        result.append(f"{key}={alias}{suffix}")
+    return result
+
+
 def render_via_abi(*, executable: Path, args: list[str], prompt: str, width: int, height: int,
                    frames: int, seed: int, cfg: float, output: Path, log_path: Path,
                    env: dict | None = None, progress=None, read_limit: int = 0,
@@ -986,6 +1076,8 @@ def render_via_abi(*, executable: Path, args: list[str], prompt: str, width: int
     if tokenizer.is_dir():
         options.append("tokenizer=" + str(tokenizer))
     options.extend(extra_options)
+    # 原生接口按 ANSI 打开文件：中文目录（loras\H3\加速）会读不到，先换成英文别名
+    options = _ascii_option_paths(options, work)
 
     config = {
         "bin": str(Path(executable).parent),

@@ -460,14 +460,21 @@ def validate_forced_audio(guides=(), ref_audios=()) -> None:
     或恰好一条独立音频。别的组合 tela 会在加载权重后才拒绝，先在本地说清楚。"""
     guides = list(guides)
     ref_audios = list(ref_audios)
-    if ref_audios:
+    if ref_audios and guides:
         raise TelaError("沿用参考原声（forced）只能有一路声音：参考音频和参考视频的原声不能同时用，"
                         "请改成「生成声音」。")
+    if ref_audios:
+        if len(ref_audios) != 1:
+            raise TelaError(f"沿用参考原声（forced）只能接 1 路参考音频（现在 {len(ref_audios)} 路）；"
+                            "请只保留 1 路参考音频，或改成「生成声音」。")
+        return
     if len(guides) != 1:
-        raise TelaError(f"沿用参考原声（forced）需要恰好接 1 段参考视频（现在 {len(guides)} 段）；"
-                        "没有视频或有多段视频时请用「生成声音」。")
+        raise TelaError(f"沿用参考原声（forced）需要恰好接 1 段带音轨的参考视频，或恰好 1 路参考音频"
+                        f"（现在参考视频 {len(guides)} 段、参考音频 0 路）；"
+                        "没有视频时可以直接接 1 路参考音频，多路请用「生成声音」。")
     if not video_has_audio(guides[0]):
-        raise TelaError(f"参考视频 {Path(guides[0]).name} 没有音轨，没法沿用原声；请用「生成声音」。")
+        raise TelaError(f"参考视频 {Path(guides[0]).name} 没有音轨，没法沿用原声；"
+                        "请用「生成声音」，或改接 1 路参考音频。")
 
 
 # ------------------------------------------------------------- lora stack

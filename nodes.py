@@ -507,7 +507,8 @@ class DsaiH3TelaSampler:
                                   "引擎最多用多少内存（MB）。0=自动按本机留余量；机器小就填小，比如 12288。"}),
             "声音": (list(AUDIO_MODES), {
                 "tooltip": "生成声音=引擎自己配音；不要声音=成片无音轨；"
-                           "沿用参考原声=只能有恰好 1 段带声音的参考视频。"}),
+                           "沿用参考原声 forced=整段锁定唯一一路输入声音生成（音频锁，口型按它对齐）："
+                           "恰好 1 段带音轨的参考视频，或恰好 1 路参考音频，二者不能同时接。"}),
             "模型": (checkpoints or [""], {
                 "tooltip": "H3 视频 checkpoint（models/diffusion_models 里带 ref2va / fl2va 的）。"}),
             "文本编码器": (text_encoders or [""], {

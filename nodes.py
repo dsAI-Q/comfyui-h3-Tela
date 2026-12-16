@@ -491,8 +491,9 @@ class DsaiH3TelaSampler:
                           "成片宽度（像素），自动按 32 对齐。显存不够先降分辨率。"}),
             "高": ("INT", {"default": 480, "min": 64, "max": 4096, "step": 32, "tooltip":
                           "成片高度（像素），自动按 32 对齐。"}),
-            "时长秒": ("FLOAT", {"default": 0.92, "min": 0.5, "max": 60.0, "step": 0.04, "tooltip":
-                                "成片时长（秒），自动按 17k+5 帧对齐；最长 60 秒，长视频靠分窗。"}),
+            "时长秒": ("FLOAT", {"default": 0.92, "min": 0.5, "step": 0.04, "tooltip":
+                                "成片时长（秒），自动按 17k+5 帧对齐；不设上限（超长视频靠分窗，"
+                                "单窗帧数由「分段数量」控制）。"}),
             "步数": ("INT", {"default": 5, "min": 1, "max": 50, "tooltip":
                             "去噪步数：越多越细也越慢。快速 lcm 配 4~5 步，标准 euler 约 12 步。"}),
             "采样器": (list(SAMPLERS), {
@@ -522,8 +523,9 @@ class DsaiH3TelaSampler:
         for index in (1, 2, 3, 4):
             required.update(_lora_slot(index, loras))
         # 长视频分窗：填「分段数量」，每段多少帧由插件按总帧数自动算（0 = 交给引擎）
-        required["分段数量"] = ("INT", {"default": 1, "min": 0, "max": 16, "step": 1, "tooltip":
-                                      "把视频分成几段生成：1=不分段；2~16=每段帧数按总帧数÷段数算（17k+5 对齐），重叠自动均摊。"})
+        required["分段数量"] = ("INT", {"default": 1, "min": 0, "step": 1, "tooltip":
+                                      "把视频分成几段生成：0/1=不分段（交给引擎按显存自动分窗）；"
+                                      "2 起=每段帧数按总帧数÷段数算（17k+5 对齐），重叠自动均摊。不设上限。"})
         required["重叠帧数"] = ("INT", {"default": 0, "min": 0, "max": 500, "step": 1, "tooltip":
                                        "相邻两段重叠多少帧；0=自动（每段帧数的 1/4）。必须小于每段帧数。"})
         required["窗口混合"] = (list(WINDOW_BLENDS), {

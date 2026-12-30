@@ -142,6 +142,69 @@ class InstallTests(unittest.TestCase):
         second = runtime.ensure_runtime()
         self.assertEqual(first, second)
 
+    def test_reinstalling_the_same_version_moves_the_old_folder_aside_first(self):
+        """同版本重装：旧目录先改名挪开再换新的，装完旧目录才删，不会原地删出残破的引擎。"""
+        first = runtime._install_locked(None)
+        marker = first.parent.parent / "marker.txt"      # 旧目录里的东西
+        marker.write_text("old", encoding="utf-8")
+        second = runtime._install_locked(None)
+        self.assertEqual(first, second)
+        self.assertFalse(marker.exists(), "旧目录应该被清掉")
+        self.assertEqual(list(runtime.RUNTIME_DIR.glob(".replaced-*")), [], "备份目录不该留下")
+
+
+    def test_manual_archive_wins_over_a_partial_download_and_is_never_touched(self):
+        """downloads 里留着半截包时也要用手动放的完整包；装完手动放的原包必须原样还在。"""
+        manual_dir = Path(self.tmp.name) / "manual"
+        manual_dir.mkdir(parents=True, exist_ok=True)
+        manual = manual_dir / runtime.archive_name()
+        shutil.copy2(self.archive, manual)
+        partial = runtime.RUNTIME_DIR / "downloads" / runtime.archive_name()
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_bytes(b"half-downloaded")
+
+        original_plugin_dir = runtime.PLUGIN_DIR
+        original_download = runtime.download
+        runtime.PLUGIN_DIR = manual_dir
+
+        def no_network(*args, **kwargs):
+            raise AssertionError("有完整的手动包时不该联网下载")
+
+        runtime.download = no_network
+        try:
+            exe = runtime.ensure_runtime()
+        finally:
+            runtime.PLUGIN_DIR = original_plugin_dir
+            runtime.download = original_download
+        self.assertTrue(exe.is_file())
+        self.assertTrue(manual.is_file(), "手动放的原包必须留着")
+        self.assertEqual(manual.read_bytes(), self.archive.read_bytes())
+        self.assertFalse(partial.exists(), "downloads 里的副本用完就删")
+
+    def test_broken_manual_archive_is_left_alone(self):
+        """手动放的包坏了：不许删，改为联网下载（这里把下载打成失败，验证原包还在）。"""
+        manual_dir = Path(self.tmp.name) / "manual2"
+        manual_dir.mkdir(parents=True, exist_ok=True)
+        manual = manual_dir / runtime.archive_name()
+        manual.write_bytes(b"not a zip")
+
+        original_plugin_dir = runtime.PLUGIN_DIR
+        original_download = runtime.download
+        runtime.PLUGIN_DIR = manual_dir
+
+        def offline(*args, **kwargs):
+            raise RuntimeError("offline")
+
+        runtime.download = offline
+        try:
+            with self.assertRaises(RuntimeError):
+                runtime.ensure_runtime()
+        finally:
+            runtime.PLUGIN_DIR = original_plugin_dir
+            runtime.download = original_download
+        self.assertTrue(manual.is_file(), "坏掉的手动包也不许删")
+        self.assertEqual(manual.read_bytes(), b"not a zip")
+
 
 class GuideFrameTests(unittest.TestCase):
     def test_at_most(self):
@@ -156,6 +219,18 @@ class GuideFrameTests(unittest.TestCase):
         for source in range(0, 400):
             got = backend.frames_at_most(source)
             self.assertTrue(got == 0 or got <= source, f"{source} -> {got}")
+
+    def test_frames_from_total(self):
+        self.assertEqual(backend.frames_from_total(0), 0)
+        self.assertEqual(backend.frames_from_total(22), 22)
+        self.assertEqual(backend.frames_from_total(240), 226)
+        self.assertEqual(backend.frames_from_total(243), 243)
+        for source in range(22, 400):
+            got = backend.frames_from_total(source)
+            self.assertLessEqual(got, source)
+            self.assertEqual((got - 5) % 17, 0, f"{source} -> {got}")
+        with self.assertRaises(backend.TelaError):
+            backend.frames_from_total(21)
 
 
 class ModeRuleTests(unittest.TestCase):
@@ -422,6 +497,11 @@ class NodeExecuteTests(unittest.TestCase):
                 self.calls["prompt_arg"] = value
                 self.calls["prompt_text"] = (Path(value[1:]).read_text(encoding="utf-8")
                                              if value.startswith("@") else value)
+            if "--prompt-neg" in args:
+                value = args[args.index("--prompt-neg") + 1]
+                self.calls["neg_arg"] = value
+                self.calls["neg_text"] = (Path(value[1:]).read_text(encoding="utf-8")
+                                           if value.startswith("@") else value)
             self.calls["refs_exist"] = {a: Path(a).is_file() for a in args
                                         if a.lower().endswith((".mp4", ".wav", ".png"))}
             output = Path(args[args.index("-o") + 1])
@@ -805,6 +885,94 @@ class NodeExecuteTests(unittest.TestCase):
         self._run()
         self.assertEqual(len(list((self.root / "output").glob("h3_tela_*.mp4"))), 2)
 
+    # ---------------------------------------------------------- 负面提示词（--prompt-neg）
+
+    NEG_HELP = "render --checkpoint --ref --prompt-neg <text|@file>"
+
+    def _neg_help(self):
+        """默认 stub 的帮助里没有 --prompt-neg；负面提示词用例换成支持的引擎（返回原值好还原）。"""
+        old = backend.cli_help
+        backend._HELP_CACHE.clear()
+        backend.cli_help = lambda exe, timeout=15: self.NEG_HELP
+        return old
+
+    def test_cfg_above_one_fills_the_default_negative_prompt(self):
+        """引擎原文：--cfg > 1.0 requires a non-empty --prompt-neg。留空就自动补默认的。"""
+        old = self._neg_help()
+        try:
+            self._run(CFG=2.0)
+        finally:
+            backend.cli_help = old
+            backend._HELP_CACHE.clear()
+        self.assertTrue(self.calls["neg_arg"].startswith("@"),
+                        "负面提示词也要走 @文件：Windows 命令行是 ANSI 编码，中文会被读成乱码")
+        self.assertEqual(self.calls["neg_text"], self.nodes.DEFAULT_NEGATIVE_PROMPT)
+
+    def test_cfg_of_one_sends_no_negative_prompt(self):
+        old = self._neg_help()
+        try:
+            self._run(CFG=1.0)
+        finally:
+            backend.cli_help = old
+            backend._HELP_CACHE.clear()
+        self.assertNotIn("--prompt-neg", self.calls["args"])
+
+    def test_own_negative_prompt_is_used_verbatim(self):
+        old = self._neg_help()
+        text = "模糊，低质量，多余的手指，脸部变形"
+        try:
+            self._run(CFG=2.0, 负面提示词=text)
+        finally:
+            backend.cli_help = old
+            backend._HELP_CACHE.clear()
+        self.assertEqual(self.calls["neg_text"], text)
+
+    def test_negative_prompt_is_still_passed_at_cfg_one(self):
+        """CFG<=1 时引擎不要求，但用户填了就该传下去。"""
+        old = self._neg_help()
+        try:
+            self._run(CFG=1.0, 负面提示词="blurry, low quality")
+        finally:
+            backend.cli_help = old
+            backend._HELP_CACHE.clear()
+        self.assertEqual(self.calls["neg_text"], "blurry, low quality")
+
+    def test_engine_without_prompt_neg_is_explained(self):
+        """老引擎没有 --prompt-neg：要说清是引擎不支持，别让人以为是参数写错。"""
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run(CFG=2.0)
+        self.assertIn("--prompt-neg", str(ctx.exception))
+
+    def test_native_path_gets_the_raw_negative_prompt(self):
+        """原生接口走 config JSON（UTF-8），负面提示词传原文，不传 @文件。"""
+        import numpy as np
+        old_available = backend.native_available
+        old_render = backend.render_via_abi
+        old_probe = backend.native_probe
+        old_help = self._neg_help()
+        seen = {}
+        backend.native_available = lambda exe: True
+        backend.native_probe = lambda exe, env=None: (True, "")
+
+        def fake_native(**kw):
+            seen.update(kw)
+            kw["output"].write_bytes(b"stub-mp4")
+            return {"images": np.zeros((2, 4, 4, 3), dtype="float32"),
+                    "audio": {"waveform": np.zeros((1, 2, 64), dtype="float32"), "sample_rate": 32000},
+                    "latent": None, "width": 4, "height": 4, "frames": 2, "timings": {}}
+
+        backend.render_via_abi = fake_native
+        try:
+            self._run(CFG=2.0, 负面提示词="模糊，低质量")
+        finally:
+            backend.native_available = old_available
+            backend.render_via_abi = old_render
+            backend.native_probe = old_probe
+            backend.cli_help = old_help
+            backend._HELP_CACHE.clear()
+        self.assertEqual(seen.get("prompt_neg"), "模糊，低质量")
+        self.assertFalse(str(seen.get("prompt_neg", "")).startswith("@"))
+
     # ---------------------------------------------------------- 控件顺序（老工作流按位置存值）
 
     def test_native_path_returns_video_latent(self):
@@ -814,7 +982,9 @@ class NodeExecuteTests(unittest.TestCase):
 
         old_available = backend.native_available
         old_render = backend.render_via_abi
+        old_probe = backend.native_probe
         backend.native_available = lambda exe: True
+        backend.native_probe = lambda exe, env=None: (True, "")
 
         def fake_native(**kw):
             kw["output"].write_bytes(b"stub-mp4")
@@ -829,6 +999,7 @@ class NodeExecuteTests(unittest.TestCase):
         finally:
             backend.native_available = old_available
             backend.render_via_abi = old_render
+            backend.native_probe = old_probe
         self.assertIsNotNone(latent, "原生接口必须把潜空间带回来")
         self.assertEqual(tuple(latent["samples"].shape), (1, 24, 2, 4, 4))
         self.assertEqual(latent["samples"].dtype, torch.float32)
@@ -854,15 +1025,36 @@ class NodeExecuteTests(unittest.TestCase):
         """abi v4 只有一轨音频输入：多段参考音频时回退命令行，别把能跑的功能弄坏。"""
         import torch
         old_available = backend.native_available
+        old_probe = backend.native_probe
         backend.native_available = lambda exe: True
+        backend.native_probe = lambda exe, env=None: (True, "")
         audio = {"waveform": torch.zeros(1, 2, 4410), "sample_rate": 44100}
         try:
             _, _, _, latent = self._run(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3),
                                         参考音频1=audio, 参考音频2=audio)
         finally:
             backend.native_available = old_available
+            backend.native_probe = old_probe
         self.assertIsNone(latent)
         self.assertIn("args", self.calls)
+
+    def test_h3_latent_socket_with_a_space_is_accepted(self):
+        """输入口叫「H3 Latent」（带空格）：ComfyUI 按输入名传参，execute 必须接得住，不能 TypeError。"""
+        import torch
+
+        old_canvas = backend.supports_latent_canvas
+        old_write = self.nodes._write_latent_canvas
+        backend.supports_latent_canvas = lambda exe: True
+        self.nodes._write_latent_canvas = lambda latent, work, denoise: {
+            "path": work / "latent_canvas.safetensors", "denoise": denoise,
+            "width": 832, "height": 480, "frames": 22}
+        try:
+            self._run(**{"H3 Latent": torch.zeros(1, 24, 7, 30, 52)})
+        finally:
+            backend.supports_latent_canvas = old_canvas
+            self.nodes._write_latent_canvas = old_write
+        self.assertIn("args", self.calls, "带空格的输入名不能把 execute 撞成 TypeError")
+        self.assertIn("--canvas", self.calls["args"])
 
     def test_widget_order_is_backward_compatible(self):
         spec = self.nodes.DsaiH3TelaSampler.INPUT_TYPES()
@@ -883,8 +1075,11 @@ class NodeExecuteTests(unittest.TestCase):
             "参考视频1路径", "参考视频2路径", "参考视频3路径",
             "参考音频1路径", "参考音频2路径", "参考音频3路径",
             "模型路径", "文本编码器路径", "视频VAE路径", "音频VAE路径",
-            "LoRA模式", "回读帧数上限", "加速模式", "参考剪枝", "潜空间降噪"])
-        self.assertEqual(len(widgets) + len(spec["required"]), 47)
+            "LoRA模式", "回读帧数上限", "加速模式", "参考剪枝", "潜空间降噪", "重制引导", "视频总帧数",
+            "钉帧", "关键帧截止",
+            "ControlNet模型", "ControlNet模型路径", "ControlNet强度", "ControlNet起始", "ControlNet结束",
+            "参考图修饰", "参考视频修饰", "参考模块", "负面提示词"])
+        self.assertEqual(len(widgets) + len(spec["required"]), 60)
         self.assertEqual(optional["参考视频1"][0], "VIDEO")
         self.assertEqual(optional["参考音频1"][0], "AUDIO")
         self.assertEqual(optional["LoRA栈"][0], "LORA_STACK")
@@ -895,6 +1090,319 @@ class NodeExecuteTests(unittest.TestCase):
         self.assertEqual(self.nodes.DsaiH3TelaSampler.RETURN_TYPES,
                          ("IMAGE", "AUDIO", "STRING", "LATENT"))
         self.assertEqual(self.nodes.DsaiH3TelaSampler.RETURN_NAMES[-1], "video_latent")
+
+    # ---------------------------------------------------------- 重制引导（--remake）
+
+    REMAKE_HELP = "render --checkpoint --ref --remake --cuda-graph --spark"
+
+    def _remake_run(self, **kw):
+        """引擎 stub 换成带 --remake 的；默认给齐「1 段引导视频 + 1 张参考图 + viggle 模型」。"""
+        import torch
+        old_help, old_frames = backend.cli_help, backend.video_frames
+        backend.cli_help = lambda exe, timeout=15: self.REMAKE_HELP
+        backend.video_frames = lambda path: 22
+        args = dict(模式="多模态参考（Ref2VA）", 重制引导=True,
+                    模型="viggle_remake_swap_pruned_int8_convrot.safetensors",
+                    参考图1=torch.zeros(1, 8, 8, 3), 参考视频1路径=str(self._clip()),
+                    时长秒=3.04)
+        args.update(kw)
+        try:
+            return self._run(**args)
+        finally:
+            backend.cli_help, backend.video_frames = old_help, old_frames
+
+    def test_remake_flag_reaches_the_command_and_guide_stays_ref(self):
+        self._remake_run()
+        argv = self.calls["args"]
+        self.assertEqual(argv[argv.index("--remake") + 1], "on")
+        self.assertNotIn("--guide", argv, "0.6.1 的重制引导要求引导视频走 --ref")
+        self.assertEqual(argv[argv.index("--frames") + 1], "22", "成片不能比引导视频长")
+
+    def test_remake_off_by_default(self):
+        import torch
+        self._run(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3),
+                  参考视频1路径=str(self._clip()))
+        self.assertNotIn("--remake", self.calls["args"])
+
+    def test_remake_needs_a_viggle_checkpoint(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._remake_run(模型="c.safetensors")
+        self.assertIn("viggle_remake", str(ctx.exception))
+
+    def test_remake_needs_exactly_one_guide(self):
+        with self.assertRaises(backend.TelaError):
+            self._remake_run(参考视频2路径=str(self._clip("clip2.mp4")))
+        with self.assertRaises(backend.TelaError):
+            self._remake_run(参考视频1=None, 参考视频1路径="")
+
+    def test_remake_needs_a_reference_image(self):
+        with self.assertRaises(backend.TelaError):
+            self._remake_run(参考图1=None)
+
+    def test_remake_needs_a_new_engine(self):
+        import torch
+        old_help = backend.cli_help
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref"
+        try:
+            with self.assertRaises(backend.TelaError) as ctx:
+                self._run(模式="多模态参考（Ref2VA）", 重制引导=True,
+                          模型="viggle_remake_swap_pruned_int8_convrot.safetensors",
+                          参考图1=torch.zeros(1, 8, 8, 3), 参考视频1路径=str(self._clip()))
+        finally:
+            backend.cli_help = old_help
+        self.assertIn("--remake", str(ctx.exception))
+
+    # ---------------------------------------------------------- 视频总帧数
+
+    def test_total_frames_input_sets_the_frame_count(self):
+        self._run(视频总帧数=240)
+        self.assertEqual(self.calls["args"][self.calls["args"].index("--frames") + 1], "226")
+
+    def test_total_frames_zero_falls_back_to_seconds(self):
+        self._run(视频总帧数=0, 时长秒=3.04)
+        self.assertEqual(self.calls["args"][self.calls["args"].index("--frames") + 1], "73")
+
+    def test_total_frames_logs_that_seconds_is_overridden(self):
+        """两个参数都在，日志要说清按总帧数出片、「时长秒」不生效。"""
+        logs = []
+        old = self.nodes.log
+        self.nodes.log = lambda *a, **k: logs.append(" ".join(str(x) for x in a))
+        try:
+            self._run(视频总帧数=240, 时长秒=5.0)
+        finally:
+            self.nodes.log = old
+        text = "\n".join(logs)
+        self.assertIn("视频总帧数", text)
+        self.assertIn("时长秒", text)
+        self.assertIn("不生效", text)
+
+    def test_total_frames_too_short_is_explained(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._run(视频总帧数=21)
+        self.assertIn("22", str(ctx.exception))
+
+    def test_total_frames_never_exceeds_the_guide_in_remake(self):
+        self._remake_run(视频总帧数=240)
+        self.assertEqual(self.calls["args"][self.calls["args"].index("--frames") + 1], "22")
+
+    def test_remake_needs_ref2va_mode(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._remake_run(模式="文生视频（T2VA）", 参考图1=None, 参考视频1=None, 参考视频1路径="")
+        self.assertIn("Ref2VA", str(ctx.exception))
+
+    # ---------------------------------------------------------- 钉帧（--pins）
+
+    PINS_HELP = "render --checkpoint --ref --pins --keyframe-until --cuda-graph --spark"
+
+    def _pins_run(self, **kw):
+        import torch
+        old_help = backend.cli_help
+        backend.cli_help = lambda exe, timeout=15: self.PINS_HELP
+        args = dict(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3),
+                    参考图2=torch.zeros(1, 8, 8, 3), 钉帧="f0,none", 关键帧截止=0.5)
+        args.update(kw)
+        try:
+            return self._run(**args)
+        finally:
+            backend.cli_help = old_help
+
+    def test_pins_reach_the_command(self):
+        self._pins_run()
+        argv = self.calls["args"]
+        self.assertEqual(argv[argv.index("--pins") + 1], "f0,none")
+        self.assertEqual(argv[argv.index("--keyframe-until") + 1], "0.5")
+
+    def test_pins_off_by_default(self):
+        import torch
+        self._run(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3))
+        self.assertNotIn("--pins", self.calls["args"])
+        self.assertNotIn("--keyframe-until", self.calls["args"])
+
+    def test_pins_count_must_match_pictures(self):
+        with self.assertRaises(backend.TelaError):
+            self._pins_run(钉帧="f0")
+
+    def test_keyframe_until_cannot_be_windowed(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._pins_run(分段数量=2, 时长秒=3.04)
+        self.assertIn("分窗", str(ctx.exception))
+
+    def test_pins_beyond_the_frame_count_are_rejected(self):
+        """引擎对越界钉帧是硬错误（pin N must be in [0, 帧数)）：插件提前拦下，并按帧数来源给提示。"""
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._pins_run(钉帧="f0,f22")          # 默认时长 0.92 秒 = 22 帧
+        self.assertIn("钉帧", str(ctx.exception))
+        self.assertIn("时长秒", str(ctx.exception))
+
+    def test_pins_beyond_total_frames_point_at_the_frame_count_widget(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._pins_run(钉帧="f0,f100", 视频总帧数=22)
+        self.assertIn("视频总帧数", str(ctx.exception))
+
+    def test_pins_need_a_new_engine(self):
+        import torch
+        old_help = backend.cli_help
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref"
+        try:
+            with self.assertRaises(backend.TelaError) as ctx:
+                self._run(模式="多模态参考（Ref2VA）", 钉帧="f0",
+                          参考图1=torch.zeros(1, 8, 8, 3))
+        finally:
+            backend.cli_help = old_help
+        self.assertIn("--pins", str(ctx.exception))
+
+    # ---------------------------------------------------------- ControlNet
+
+    CN_HELP = "render --checkpoint --ref --controlnet --control --cuda-graph --spark"
+
+    def _cn_run(self, **kw):
+        import torch
+        old_help = backend.cli_help
+        backend.cli_help = lambda exe, timeout=15: self.CN_HELP
+        args = dict(ControlNet模型="cn.safetensors", ControlNet控制图=torch.zeros(1, 8, 8, 3))
+        args.update(kw)
+        try:
+            return self._run(**args)
+        finally:
+            backend.cli_help = old_help
+
+    def test_controlnet_flags_reach_the_command(self):
+        self._cn_run()
+        argv = self.calls["args"]
+        self.assertEqual(argv[argv.index("--controlnet") + 1], "cn.safetensors:1")
+        control = argv[argv.index("--control") + 1]
+        self.assertTrue(control.endswith(".png"))
+        self.assertTrue(self.calls["refs_exist"][control], "控制图必须先落盘")
+
+    def test_controlnet_strength_and_range(self):
+        self._cn_run(ControlNet强度=0.6, ControlNet起始=0.2, ControlNet结束=0.8)
+        argv = self.calls["args"]
+        self.assertEqual(argv[argv.index("--controlnet") + 1], "cn.safetensors:0.6:0.2:0.8")
+
+    def test_controlnet_off_by_default(self):
+        self._run()
+        self.assertNotIn("--controlnet", self.calls["args"])
+        self.assertNotIn("--control", self.calls["args"])
+
+    def test_controlnet_needs_control(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._cn_run(ControlNet控制图=None)
+        self.assertIn("控制素材", str(ctx.exception))
+
+    def test_control_needs_model(self):
+        import torch
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._cn_run(ControlNet模型="不用 ControlNet", ControlNet控制图=torch.zeros(1, 8, 8, 3))
+        self.assertIn("--controlnet", str(ctx.exception))
+
+    def test_controlnet_rejects_windowing(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._cn_run(分段数量=2, 时长秒=3.04)
+        self.assertIn("分窗", str(ctx.exception))
+
+    def test_controlnet_rejects_pcrg_and_codec(self):
+        """要在找 CodecOPSD LoRA 之前就报「ControlNet 不支持」，别先让人去下载 LoRA。"""
+        for mode in ("pcrg（免训练剪枝）", "codec（H.264 剪枝，要 LoRA）"):
+            with self.assertRaises(backend.TelaError, msg=mode) as ctx:
+                self._cn_run(参考剪枝=mode)
+            self.assertIn("ControlNet", str(ctx.exception), msg=mode)
+
+    def test_controlnet_rejects_int4_checkpoint(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._cn_run(模型="minimax-h3-ref2va-int4.safetensors")
+        self.assertIn("INT8", str(ctx.exception))
+
+    def test_controlnet_rejects_two_control_inputs(self):
+        import torch
+        with self.assertRaises(backend.TelaError):
+            self._cn_run(ControlNet控制视频=FakeVideo(source=str(self._clip())),
+                         ControlNet控制图=torch.zeros(1, 8, 8, 3))
+
+    def test_controlnet_needs_a_capable_engine(self):
+        import torch
+        old_help = backend.cli_help
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref"
+        try:
+            with self.assertRaises(backend.TelaError) as ctx:
+                self._run(ControlNet模型="cn.safetensors", ControlNet控制图=torch.zeros(1, 8, 8, 3))
+        finally:
+            backend.cli_help = old_help
+        self.assertIn("--controlnet", str(ctx.exception))
+
+    # ---------------------------------------------------------- 参考修饰符 / 参考模块
+
+    MOD_HELP = ("render --checkpoint --ref <path>[:<size>|:match|:max][:w<range>][:prompt] "
+                "--refmod <name|path>[:strength[:copies]] --remake --pins --keyframe-until "
+                "--controlnet --control --cuda-graph --spark")
+
+    def _mod_run(self, **kw):
+        import torch
+        old_help = backend.cli_help
+        backend.cli_help = lambda exe, timeout=15: self.MOD_HELP
+        args = dict(模式="多模态参考（Ref2VA）", 参考图1=torch.zeros(1, 8, 8, 3),
+                    参考视频1路径=str(self._clip()))
+        args.update(kw)
+        try:
+            return self._run(**args)
+        finally:
+            backend.cli_help = old_help
+
+    def _refs_of(self, argv):
+        return [a for i, a in enumerate(argv) if i and argv[i - 1] == "--ref"]
+
+    def test_ref_modifiers_reach_the_command(self):
+        self._mod_run(参考图修饰="match:w0", 参考视频修饰="w0-1")
+        refs = self._refs_of(self.calls["args"])
+        self.assertTrue(refs[0].endswith(".png:match:w0"), refs[0])
+        self.assertTrue(refs[1].endswith(".mp4:w0-1"), refs[1])
+
+    def test_refmods_reach_the_command(self):
+        self._mod_run(参考模块="myref:0.8:2\n# 注释\n\nother")
+        argv = self.calls["args"]
+        entries = [a for i, a in enumerate(argv) if i and argv[i - 1] == "--refmod"]
+        self.assertEqual(entries, ["myref:0.8:2", "other"])
+
+    def test_ref_modifiers_off_by_default(self):
+        self._mod_run()
+        refs = self._refs_of(self.calls["args"])
+        self.assertTrue(refs[0].endswith(".png"))
+        self.assertTrue(refs[1].endswith(".mp4"))
+        self.assertNotIn("--refmod", self.calls["args"])
+
+    def test_match_is_rejected_on_video(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._mod_run(参考视频修饰="match")
+        self.assertIn("image-only", str(ctx.exception))
+
+    def test_unreadable_modifier_is_rejected(self):
+        with self.assertRaises(backend.TelaError):
+            self._mod_run(参考图修饰="foo bar")
+
+    def test_remake_rejects_prompt_modifier(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._mod_run(重制引导=True, 模型="viggle_remake_swap_pruned_int8_convrot.safetensors",
+                          参考图修饰="prompt")
+        self.assertIn("prompt", str(ctx.exception))
+
+    def test_pcrg_rejects_prompt_guide(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._mod_run(参考剪枝="pcrg（免训练剪枝）", 参考视频修饰="prompt")
+        self.assertIn("pcrg", str(ctx.exception))
+
+    def test_forced_audio_rejects_prompt_guide(self):
+        old_audio = backend.video_has_audio
+        backend.video_has_audio = lambda path: True
+        try:
+            with self.assertRaises(backend.TelaError) as ctx:
+                self._mod_run(声音="沿用参考原声 forced", 参考视频修饰="prompt")
+        finally:
+            backend.video_has_audio = old_audio
+        self.assertIn("prompt", str(ctx.exception))
+
+    def test_refmod_missing_file_is_reported(self):
+        with self.assertRaises(backend.TelaError) as ctx:
+            self._mod_run(参考模块="E:\\nope\\x.safetensors")
+        self.assertIn("x.safetensors", str(ctx.exception))
 
 
 class LatentBridgeTests(unittest.TestCase):
@@ -1016,7 +1524,7 @@ class EngineOptionTests(unittest.TestCase):
 
     def test_native_library_is_looked_up_next_to_the_exe(self):
         with _scratch() as tmp:
-            bin_dir = Path(tmp.name) / "bin"
+            bin_dir = Path(tmp) / "bin"          # tmp 本身就是 _scratch() 建好的目录
             bin_dir.mkdir()
             exe = bin_dir / "tela.exe"
             exe.write_bytes(b"stub")
@@ -1024,6 +1532,19 @@ class EngineOptionTests(unittest.TestCase):
             (bin_dir / "h3.dll").write_bytes(b"stub")
             self.assertTrue(backend.native_available(exe))
             self.assertEqual(backend.native_library(exe).name, "h3.dll")
+
+    def test_tela_dll_is_used_when_h3_dll_is_absent(self):
+        """0.5.23 起的引擎只有 tela.dll（符号 tela_*）：不认它的话 0.6.1 永远走命令行、拿不到潜空间。"""
+        with _scratch() as tmp:
+            bin_dir = Path(tmp) / "bin"          # tmp 本身就是 _scratch() 建好的目录
+            bin_dir.mkdir()
+            exe = bin_dir / "tela.exe"
+            exe.write_bytes(b"stub")
+            (bin_dir / "tela.dll").write_bytes(b"stub")
+            self.assertTrue(backend.native_available(exe))
+            self.assertEqual(backend.native_library(exe).name, "tela.dll")
+            (bin_dir / "h3.dll").write_bytes(b"stub")
+            self.assertEqual(backend.native_library(exe).name, "h3.dll", "两代都在时优先 h3.dll")
 
 
 class ArchivePlanTests(unittest.TestCase):
@@ -1049,7 +1570,7 @@ class ArchivePlanTests(unittest.TestCase):
 
     def test_truncated_zip_is_detected_as_incomplete(self):
         with _scratch() as tmp:
-            folder = Path(tmp.name)
+            folder = Path(tmp)
             full = folder / "full.zip"
             with zipfile.ZipFile(full, "w") as package:
                 package.writestr("bin/tela.exe", b"x" * 5000)
@@ -1149,6 +1670,110 @@ class ChinesePathTests(unittest.TestCase):
         self.assertEqual(backend._split_lora_option("D:/a/b:0.7:ref"), ("D:/a/b", ":0.7:ref"))
         # 不是挂法后缀就别乱拆
         self.assertEqual(backend._split_lora_option("D:/a/b:1:weird"), ("D:/a/b:1:weird", ""))
+
+
+class AsciiSafeTests(unittest.TestCase):
+    """非 ASCII 参考文件：不同目录里清洗后同名的文件不能互相覆盖。"""
+
+    def setUp(self):
+        self.nodes = sys.modules["dsai_h3_tela.nodes"]
+        self.tmp = _scratch()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp.name, ignore_errors=True)
+
+    def test_two_chinese_files_that_clean_to_the_same_name_stay_separate(self):
+        first = self.root / "素材A" / "动作.mp4"
+        second = self.root / "素材B" / "表情.mp4"
+        for path, payload in ((first, b"AAA"), (second, b"BBB")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        work = self.root / "work"
+        work.mkdir()
+
+        a = self.nodes._ascii_safe(first, work, "参考视频1", "video_1")
+        b = self.nodes._ascii_safe(second, work, "参考视频2", "video_2")
+
+        self.assertNotEqual(a, b, "两个来源不能写到同一个临时文件")
+        self.assertEqual(a.read_bytes(), b"AAA")
+        self.assertEqual(b.read_bytes(), b"BBB")
+        self.assertTrue(str(a).isascii() and str(b).isascii())
+
+    def test_ascii_path_is_returned_untouched(self):
+        path = self.root / "clip.mp4"
+        path.write_bytes(b"x")
+        self.assertEqual(self.nodes._ascii_safe(path, self.root, "参考视频1", "video_1"), path)
+
+
+class VersionTests(unittest.TestCase):
+    """__init__.__version__ 必须和 pyproject.toml 的 version 一致（0.3.6 / 0.3.7 两次发布都漏改过）。"""
+
+    def test_dunder_version_matches_pyproject(self):
+        import re
+
+        text = (PLUGIN / "pyproject.toml").read_text(encoding="utf-8")
+        match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+        self.assertIsNotNone(match, "pyproject.toml 里没找到 version")
+        module = sys.modules["dsai_h3_tela"]
+        self.assertEqual(module.__version__, match.group(1))
+
+
+class InstallLockTests(unittest.TestCase):
+    """安装锁：拿到锁要起心跳、退出要放锁；must_hold（「安装或更新」）时没拿到锁绝不能返回。"""
+
+    def setUp(self):
+        self.tmp = _scratch()
+        self.path = Path(self.tmp.name) / "install.lock"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp.name, ignore_errors=True)
+
+    def test_lock_is_taken_and_released(self):
+        with runtime._InstallFileLock(self.path, wait_seconds=0) as lock:
+            self.assertTrue(lock.held)
+            self.assertTrue(self.path.is_file())
+        self.assertFalse(self.path.exists(), "退出时必须放锁")
+
+    def test_must_hold_never_returns_without_the_lock(self):
+        self.path.write_text("999999", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            with runtime._InstallFileLock(self.path, wait_seconds=0, must_hold=True):
+                pass
+        self.assertTrue(self.path.is_file(), "别人的锁不能被我们删掉")
+
+    def test_stale_lock_is_reclaimed(self):
+        self.path.write_text("999999", encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(self.path, (old, old))
+        with runtime._InstallFileLock(self.path, wait_seconds=0) as lock:
+            self.assertTrue(lock.held, "超过 30 分钟的锁应该被当成上次装崩留下的")
+
+
+class OpenerTests(unittest.TestCase):
+    """没读到 Windows 系统代理时，不能把 HTTP_PROXY / HTTPS_PROXY 环境变量屏蔽掉。"""
+
+    def test_environment_proxy_is_honoured(self):
+        import urllib.request
+
+        original_proxy = runtime._windows_proxy
+        keys = ("HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")
+        original_env = {key: os.environ.get(key) for key in keys}
+        runtime._windows_proxy = lambda: None
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:9/"
+        os.environ.pop("NO_PROXY", None)
+        os.environ.pop("no_proxy", None)
+        try:
+            opener = runtime._opener()
+        finally:
+            runtime._windows_proxy = original_proxy
+            for key, value in original_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        handler = next(h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler))
+        self.assertEqual(handler.proxies.get("http"), "http://127.0.0.1:9/")
 
 
 class LoraLoaderTests(unittest.TestCase):
@@ -1451,6 +2076,17 @@ class BlankValueTests(unittest.TestCase):
         self.assertEqual(inputs, {})
         self.assertEqual(changes, [])
 
+    def test_boolean_strings_and_blanks(self):
+        for text, expected in (("true", True), ("1", True), ("on", True),
+                               ("false", False), ("0", False), ("off", False), ("", False)):
+            inputs, _ = self._clean({"重制引导": text})
+            self.assertIs(inputs["重制引导"], expected, text)
+        inputs, _ = self._clean({"重制引导": None})
+        self.assertIs(inputs["重制引导"], False)
+        inputs, changes = self._clean({"重制引导": True})
+        self.assertIs(inputs["重制引导"], True)
+        self.assertEqual(changes, [])
+
     def test_prompt_hook_only_touches_this_plugin(self):
         prompt = {
             "6": {"class_type": "DsaiH3TelaSampler",
@@ -1488,6 +2124,275 @@ class BlankValueTests(unittest.TestCase):
                 sys.modules["server"] = old
         self.assertEqual(len(handlers), 1)
         self.assertIs(handlers[0], self.nodes.sanitize_prompt)
+
+
+class RemakeBackendTests(unittest.TestCase):
+    """重制引导的纯函数部分：引擎能力探测、参数拼装、组合校验。"""
+
+    def setUp(self):
+        self.old_help = backend.cli_help
+        self.old_log = backend.log
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref --remake --guide"
+        backend.log = lambda *a, **k: None
+
+    def tearDown(self):
+        backend.cli_help = self.old_help
+        backend.log = self.old_log
+
+    def _args(self, **kw):
+        base = dict(executable=Path("tela.exe"), prompt="p", mode="Ref2VA", width=832, height=480,
+                    frames=22, steps=5, seed=1, sampler="lcm", cfg=1.0, audio="generate",
+                    vram_budget="12gb", checkpoint=Path("viggle_remake_swap.safetensors"),
+                    text_encoder=Path("t"), video_vae=Path("v"), audio_vae=Path("a"),
+                    output=Path("o.mp4"))
+        base.update(kw)
+        return backend.build_command(**base)
+
+    def test_engine_support_probe(self):
+        self.assertTrue(backend.supports_remake(Path("tela.exe")))
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref"
+        self.assertFalse(backend.supports_remake(Path("tela.exe")))
+
+    def test_flag_and_refs(self):
+        args = self._args(remake=True, pictures=[Path("p.png")], guides=[Path("g.mp4")])
+        self.assertEqual(args[args.index("--remake") + 1], "on")
+        self.assertNotIn("--guide", args)
+        refs = [a for i, a in enumerate(args) if i and args[i - 1] == "--ref"]
+        self.assertEqual(refs, ["p.png", "g.mp4"])
+
+    def test_old_guide_flag_still_used_without_remake(self):
+        args = self._args(guides=[Path("g.mp4")])
+        self.assertNotIn("--remake", args)
+        self.assertEqual(args[args.index("--guide") + 1], "g.mp4")
+
+    def test_validate_combinations(self):
+        ckpt = Path("viggle_remake_swap_pruned_int8_convrot.safetensors")
+        backend.validate_remake(ckpt, pictures=[Path("p.png")], guides=[Path("g.mp4")], frames=22)
+        for bad in (
+            dict(checkpoint=Path("minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
+                 pictures=[Path("p.png")], guides=[Path("g.mp4")], frames=22),
+            dict(checkpoint=ckpt, pictures=[Path("p.png")], guides=[], frames=22),
+            dict(checkpoint=ckpt, pictures=[Path("p.png")],
+                 guides=[Path("a.mp4"), Path("b.mp4")], frames=22),
+            dict(checkpoint=ckpt, pictures=[], guides=[Path("g.mp4")], frames=22),
+            dict(checkpoint=ckpt, pictures=[Path("p.png")], guides=[Path("g.mp4")], frames=4),
+        ):
+            with self.assertRaises(backend.TelaError, msg=str(bad)):
+                backend.validate_remake(**bad)
+
+
+class PinsTests(unittest.TestCase):
+    """钉帧（--pins）/ 关键帧截止（--keyframe-until）的纯函数部分。"""
+
+    def setUp(self):
+        self.old_help = backend.cli_help
+        self.old_log = backend.log
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref --pins --keyframe-until"
+        backend.log = lambda *a, **k: None
+
+    def tearDown(self):
+        backend.cli_help = self.old_help
+        backend.log = self.old_log
+
+    def test_parse_and_format(self):
+        pins = backend.parse_pins("f0,none,f12", 3)
+        self.assertEqual(pins, [0, None, 12])
+        self.assertEqual(backend.format_pins(pins), "f0,none,f12")
+
+    def test_plain_numbers_and_spacing(self):
+        self.assertEqual(backend.parse_pins("0, none , 12", 3), [0, None, 12])
+        self.assertEqual(backend.parse_pins("f0，none", 2), [0, None])
+
+    def test_blank_and_all_none_are_omitted(self):
+        self.assertIsNone(backend.parse_pins("", 2))
+        self.assertIsNone(backend.parse_pins("none,none", 2))
+
+    def test_count_must_match_pictures(self):
+        with self.assertRaises(backend.TelaError):
+            backend.parse_pins("f0,f12", 3)
+
+    def test_bad_token_negative_and_duplicates(self):
+        for bad in ("x0", "f-1", "f3,f3"):
+            with self.assertRaises(backend.TelaError, msg=bad):
+                backend.parse_pins(bad, 2 if bad == "f3,f3" else 1)
+
+    def test_first_frame_collision(self):
+        with self.assertRaises(backend.TelaError):
+            backend.parse_pins("f0", 1, first_frame=Path("first.png"))
+        self.assertEqual(backend.parse_pins("f5", 1, first_frame=Path("first.png")), [5])
+
+    def test_keyframe_until_range(self):
+        self.assertEqual(backend.validate_keyframe_until(0.5), 0.5)
+        self.assertEqual(backend.validate_keyframe_until(0), 0.0)
+        for bad in (1.5, -0.1, "abc"):
+            with self.assertRaises(backend.TelaError, msg=str(bad)):
+                backend.validate_keyframe_until(bad)
+
+    def test_engine_support_probe(self):
+        self.assertTrue(backend.supports_pins(Path("tela.exe")))
+        self.assertTrue(backend.supports_keyframe_until(Path("tela.exe")))
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref"
+        self.assertFalse(backend.supports_pins(Path("tela.exe")))
+        self.assertFalse(backend.supports_keyframe_until(Path("tela.exe")))
+
+    def _args(self, **kw):
+        base = dict(executable=Path("tela.exe"), prompt="p", mode="Ref2VA", width=832, height=480,
+                    frames=22, steps=5, seed=1, sampler="lcm", cfg=1.0, audio="generate",
+                    vram_budget="12gb", checkpoint=Path("c"), text_encoder=Path("t"),
+                    video_vae=Path("v"), audio_vae=Path("a"), output=Path("o.mp4"))
+        base.update(kw)
+        return backend.build_command(**base)
+
+    def test_command_flags(self):
+        args = self._args(pins="f0,none", keyframe_until=0.5)
+        self.assertEqual(args[args.index("--pins") + 1], "f0,none")
+        self.assertEqual(args[args.index("--keyframe-until") + 1], "0.5")
+        plain = self._args()
+        self.assertNotIn("--pins", plain)
+        self.assertNotIn("--keyframe-until", plain)
+
+
+class ControlNetTests(unittest.TestCase):
+    """ControlNet（--controlnet + --control）的纯函数部分。"""
+
+    def setUp(self):
+        self.old_help = backend.cli_help
+        self.old_log = backend.log
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref --controlnet --control"
+        backend.log = lambda *a, **k: None
+
+    def tearDown(self):
+        backend.cli_help = self.old_help
+        backend.log = self.old_log
+
+    def test_engine_support_probe(self):
+        self.assertTrue(backend.supports_controlnet(Path("tela.exe")))
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref --controlnet"
+        self.assertFalse(backend.supports_controlnet(Path("tela.exe")), "只有 --controlnet 没有 --control 也不行")
+
+    def test_format_strength_only_and_full_range(self):
+        self.assertEqual(backend.format_controlnet(Path("cn.safetensors"), 0.8), "cn.safetensors:0.8")
+        self.assertEqual(backend.format_controlnet(Path("cn.safetensors"), 1.0, 0.0, 1.0), "cn.safetensors:1")
+
+    def test_format_with_range(self):
+        self.assertEqual(backend.format_controlnet(Path("cn.safetensors"), 0.6, 0.2, 0.8),
+                         "cn.safetensors:0.6:0.2:0.8")
+
+    def test_invalid_strength_and_range(self):
+        for bad in ({"strength": -0.1}, {"strength": float("nan")}, {"strength": float("inf")},
+                    {"start": 0.8, "end": 0.2}, {"start": -0.1}, {"end": 1.2}):
+            with self.assertRaises(backend.TelaError, msg=str(bad)):
+                backend.format_controlnet(Path("cn.safetensors"), **bad)
+
+    def test_checkpoint_quant_rule(self):
+        backend.validate_controlnet_checkpoint(Path("minimax_h3_ref2va_pruned_int8_convrot.safetensors"))
+        for bad in ("minimax-h3-ref2va-int4.safetensors", "model_nvfp4.safetensors", "s3_w4a8.safetensors"):
+            with self.assertRaises(backend.TelaError, msg=bad):
+                backend.validate_controlnet_checkpoint(Path(bad))
+
+    def _args(self, **kw):
+        base = dict(executable=Path("tela.exe"), prompt="p", mode="T2VA", width=832, height=480,
+                    frames=22, steps=5, seed=1, sampler="lcm", cfg=1.0, audio="generate",
+                    vram_budget="12gb", checkpoint=Path("c"), text_encoder=Path("t"),
+                    video_vae=Path("v"), audio_vae=Path("a"), output=Path("o.mp4"))
+        base.update(kw)
+        return backend.build_command(**base)
+
+    def test_command_flags(self):
+        args = self._args(controlnet="cn.safetensors:1", control="g.mp4")
+        self.assertEqual(args[args.index("--controlnet") + 1], "cn.safetensors:1")
+        self.assertEqual(args[args.index("--control") + 1], "g.mp4")
+        plain = self._args()
+        self.assertNotIn("--controlnet", plain)
+        self.assertNotIn("--control", plain)
+
+
+class RefModifierTests(unittest.TestCase):
+    """参考修饰符（--ref 的 :size/:match/:max/:w…/:prompt）和参考模块（--refmod）的纯函数部分。"""
+
+    def setUp(self):
+        self.old_help = backend.cli_help
+        self.old_log = backend.log
+        backend.cli_help = lambda exe, timeout=15: (
+            "render --checkpoint --ref <path>[:<size>|:match|:max][:w<range>][:prompt] --refmod <name>")
+        backend.log = lambda *a, **k: None
+
+    def tearDown(self):
+        backend.cli_help = self.old_help
+        backend.log = self.old_log
+
+    def test_engine_support_probe(self):
+        self.assertTrue(backend.supports_ref_modifiers(Path("tela.exe")))
+        self.assertTrue(backend.supports_refmod(Path("tela.exe")))
+        backend.cli_help = lambda exe, timeout=15: "render --checkpoint --ref"
+        self.assertFalse(backend.supports_ref_modifiers(Path("tela.exe")))
+        self.assertFalse(backend.supports_refmod(Path("tela.exe")))
+
+    def test_normalize_basics_and_order(self):
+        self.assertEqual(backend.normalize_ref_modifiers(""), "")
+        self.assertEqual(backend.normalize_ref_modifiers("match"), "match")
+        self.assertEqual(backend.normalize_ref_modifiers("max:w0-1"), "max:w0-1")
+        self.assertEqual(backend.normalize_ref_modifiers("prompt"), "prompt")
+        self.assertEqual(backend.normalize_ref_modifiers(" 768 : w0,2 : prompt "), "768:w0,2:prompt")
+        self.assertEqual(backend.normalize_ref_modifiers("prompt:match"), "match:prompt", "按引擎语法重排")
+        self.assertEqual(backend.normalize_ref_modifiers("match：w0"), "match:w0", "中文冒号也认")
+
+    def test_normalize_rejects_bad_input(self):
+        for bad in ("match:max", "768:1024", "w0:w1", "prompt:prompt", "foo bar", "a\\b"):
+            with self.assertRaises(backend.TelaError, msg=bad):
+                backend.normalize_ref_modifiers(bad)
+        with self.assertRaises(backend.TelaError):
+            backend.normalize_ref_modifiers("match", kind="video")
+        with self.assertRaises(backend.TelaError):
+            backend.normalize_ref_modifiers("max", kind="video")
+        self.assertEqual(backend.normalize_ref_modifiers("768", kind="video"), "768")
+
+    def test_strip_modifiers(self):
+        self.assertEqual(backend.strip_ref_modifiers("a.png:match:w0"), "a.png")
+        self.assertEqual(backend.strip_ref_modifiers("E:\\x\\a.mp4:prompt"), "E:\\x\\a.mp4")
+        self.assertEqual(backend.strip_ref_modifiers("a.wav"), "a.wav")
+        self.assertEqual(backend.strip_ref_modifiers("noext"), "noext")
+
+    def test_split_refs_ignores_modifiers(self):
+        pictures, guides, audios = backend.split_refs(
+            ["p.png:match", "E:\\v\\a.mp4:w0-1:prompt", "b.wav"])
+        self.assertEqual(pictures, ["p.png"])
+        self.assertEqual(guides, ["E:\\v\\a.mp4"])
+        self.assertEqual(audios, ["b.wav"])
+
+    def test_parse_refmods(self):
+        self.assertEqual(backend.parse_refmods(""), [])
+        self.assertEqual(backend.parse_refmods("myref"), ["myref"])
+        self.assertEqual(backend.parse_refmods("myref:0.8"), ["myref:0.8"])
+        self.assertEqual(backend.parse_refmods("myref:0.8:2\n# 注释\n\nother"),
+                         ["myref:0.8:2", "other"])
+        with self.assertRaises(backend.TelaError):
+            backend.parse_refmods("E:\\nope\\x.safetensors")
+
+    def test_remake_accepts_refmod_as_reference(self):
+        ckpt = Path("viggle_remake_swap_pruned_int8_convrot.safetensors")
+        backend.validate_remake(ckpt, pictures=[], guides=[Path("g.mp4")], frames=22,
+                                refmods=["myref"])
+        with self.assertRaises(backend.TelaError):
+            backend.validate_remake(ckpt, pictures=[], guides=[Path("g.mp4")], frames=22)
+
+    def _args(self, **kw):
+        base = dict(executable=Path("tela.exe"), prompt="p", mode="Ref2VA", width=832, height=480,
+                    frames=22, steps=5, seed=1, sampler="lcm", cfg=1.0, audio="generate",
+                    vram_budget="12gb", checkpoint=Path("c"), text_encoder=Path("t"),
+                    video_vae=Path("v"), audio_vae=Path("a"), output=Path("o.mp4"))
+        base.update(kw)
+        return backend.build_command(**base)
+
+    def test_command_flags(self):
+        args = self._args(pictures=[Path("p.png")], guides=[Path("g.mp4")], ref_audios=[Path("a.wav")],
+                          picture_mods="match", guide_mods="w0", refmods=["myref:0.5"])
+        refs = [a for i, a in enumerate(args) if i and args[i - 1] == "--ref"]
+        self.assertEqual(refs, ["p.png:match", "g.mp4:w0", "a.wav"])
+        self.assertEqual(args[args.index("--refmod") + 1], "myref:0.5")
+        plain = self._args(pictures=[Path("p.png")])
+        self.assertEqual([a for i, a in enumerate(plain) if i and plain[i - 1] == "--ref"], ["p.png"])
+        self.assertNotIn("--refmod", plain)
 
 
 class VramChoiceTests(unittest.TestCase):

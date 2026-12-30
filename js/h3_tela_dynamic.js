@@ -259,6 +259,7 @@ function refresh(node, removeExtras) {
       ensureReferenceInputs(node, removeExtras);
       refreshLegacyWidgets(node);
       applyWindowWidgets(node);
+      applyFrameCountWidgets(node);
     }
     applyDomTooltips(node);
     clampPromptWidget(node);
@@ -286,6 +287,29 @@ function applyWindowWidgets(node) {
     if (widget.disabled !== want) { widget.disabled = want; changed = true; }
     if (widget.syncLiveDisabled) widget.syncLiveDisabled();
   }
+  if (changed) node.updateComputedDisabled?.();
+}
+
+// 「视频总帧数」接了线或填了 >0 会覆盖「时长秒」（成片按总帧数出）。
+// 两个都摆着能填会让人以为时长还在起作用：总帧数生效时把「时长秒」置灰。
+function applyFrameCountWidgets(node) {
+  if (node.type !== SAMPLER) return;
+  const find = (name) => (node.widgets || []).find((w) => w.name === name);
+  const seconds = find("时长秒");
+  if (!seconds) return;
+  const linked = (node.inputs || []).some(
+    (input) => input.name === "视频总帧数" && input.link != null,
+  );
+  const total = find("视频总帧数");
+  const raw = total ? String(total.value ?? "").trim() : "";
+  const value = raw === "" ? 0 : Number(raw);
+  const active = linked || (Number.isFinite(value) && value > 0);
+  let changed = false;
+  if (seconds.disabled !== active) {
+    seconds.disabled = active;
+    changed = true;
+  }
+  if (seconds.syncLiveDisabled) seconds.syncLiveDisabled();
   if (changed) node.updateComputedDisabled?.();
 }
 

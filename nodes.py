@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -65,6 +66,20 @@ REF_TOKENS = {
     "codec（H.264 剪枝，要 LoRA）": "codec",
 }
 LORA_NONE = "不挂 LoRA"
+CONTROLNET_NONE = "不用 ControlNet"
+# CFG>1 时引擎强制要求非空的负面提示词（--cfg > 1.0 requires a non-empty --prompt-neg）；
+# 留空就自动填这份，够用且不会把画面带偏
+DEFAULT_NEGATIVE_PROMPT = (
+    "blurry, low quality, distorted face, deformed features, extra fingers, "
+    "watermark, text, subtitles, cartoon, 3d render, frozen frame"
+)
+
+
+def _as_bool(value) -> bool:
+    """开关控件的值：批处理工具可能写成字符串（"false"/"0"），别让 "false" 变成 True。"""
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on", "是", "开")
+    return bool(value)
 
 
 def _lora_slot(index: int, loras: list[str]) -> dict:
@@ -161,12 +176,20 @@ def _keep_render(output: Path) -> Path | None:
     return saved
 
 
-def _ascii_safe(path: Path, work: Path, label: str) -> Path:
-    """参考视频/音频路径含中文时复制成 ASCII 临时文件，原文件不动。"""
+def _ascii_safe(path: Path, work: Path, label: str, stem: str = "") -> Path:
+    """参考视频/音频路径含中文时复制成 ASCII 临时文件，原文件不动。
+
+    临时名 = 用途 + 来源路径的哈希 + 清洗后的文件名：不同目录里清洗后同名的文件
+    （D:\\素材A\\动作.mp4 和 D:\\素材B\\表情.mp4 清洗后都变成 __.mp4）不会互相覆盖。
+    """
     if path is None or str(path).isascii():
         return path
-    target = work / ("input_" + re.sub(r"[^0-9A-Za-z._-]", "_", path.name))
-    shutil.copy2(path, target)
+    digest = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:8]
+    safe_name = re.sub(r"[^0-9A-Za-z._-]", "_", path.name)
+    prefix = f"input_{stem}_" if stem else "input_"
+    target = work / f"{prefix}{digest}_{safe_name}"
+    if not target.is_file():
+        shutil.copy2(path, target)
     log(f"{label}路径含非 ASCII 字符，已复制成临时文件：{target.name}")
     return target
 
@@ -294,7 +317,7 @@ def _video_to_file(video, work: Path, stem: str, label: str) -> Path:
         crop = None
     if (isinstance(source, (str, Path)) and Path(source).is_file()
             and Path(source).suffix.lower() == ".mp4" and trim == (0.0, 0.0) and not crop):
-        return _ascii_safe(Path(source), work, label)
+        return _ascii_safe(Path(source), work, label, stem)
 
     target = work / f"{stem}.mp4"
     try:
@@ -368,7 +391,7 @@ def _reference_file(value, text, work: Path, stem: str, label: str, converter):
     path = Path(text)
     if not path.is_file():
         raise backend.TelaError(f"{label} not found: {path}")
-    return _ascii_safe(path, work, label)
+    return _ascii_safe(path, work, label, stem)
 
 
 def _comfy_progress():
@@ -477,6 +500,12 @@ class DsaiH3TelaSampler:
         video_vaes = sorted(video_vaes, key=lambda n: (0 if "int8" in n.lower() else 1, n))
         audio_vaes = backend.list_models("vae", ("audio_vae",))
         loras = [LORA_NONE] + backend.list_lora_names()
+        try:
+            controlnet_names = [n for n in backend.list_models("controlnet", ())
+                                if "controlnet" in n.lower() or "h3" in n.lower()]
+        except Exception:
+            controlnet_names = []
+        controlnets = [CONTROLNET_NONE] + controlnet_names
 
         # 控件顺序不能动：老工作流按位置存值，动了就会全部错位。
         # 每个输入都带一句中文 tooltip：鼠标停在参数上 0.5 秒后由 ComfyUI 原生提示显示。
@@ -493,7 +522,7 @@ class DsaiH3TelaSampler:
                           "成片高度（像素），自动按 32 对齐。"}),
             "时长秒": ("FLOAT", {"default": 0.92, "min": 0.5, "step": 0.04, "tooltip":
                                 "成片时长（秒），自动按 17k+5 帧对齐；不设上限（超长视频靠分窗，"
-                                "单窗帧数由「分段数量」控制）。"}),
+                                "单窗帧数由「分段数量」控制）。「视频总帧数」>0 或接了线时本项被覆盖。"}),
             "步数": ("INT", {"default": 5, "min": 1, "max": 50, "tooltip":
                             "去噪步数：越多越细也越慢。快速 lcm 配 4~5 步，标准 euler 约 12 步。"}),
             "采样器": (list(SAMPLERS), {
@@ -507,9 +536,9 @@ class DsaiH3TelaSampler:
             "内存上限MB": ("INT", {"default": 0, "min": 0, "max": 262144, "step": 1024, "tooltip":
                                   "引擎最多用多少内存（MB）。0=自动按本机留余量；机器小就填小，比如 12288。"}),
             "声音": (list(AUDIO_MODES), {
-                "tooltip": "生成声音=引擎自己配音；不要声音=成片无音轨；"
-                           "沿用参考原声 forced=整段锁定唯一一路输入声音生成（音频锁，口型按它对齐）："
-                           "恰好 1 段带音轨的参考视频，或恰好 1 路参考音频，二者不能同时接。"}),
+                "tooltip": "生成声音=引擎配音；不要声音=无音轨；"
+                           "沿用参考原声 forced=锁定唯一一路输入音频（口型按它对齐）："
+                           "只要 1 段参考视频或 1 路参考音频，不能同时接。"}),
             "模型": (checkpoints or [""], {
                 "tooltip": "H3 视频 checkpoint（models/diffusion_models 里带 ref2va / fl2va 的）。"}),
             "文本编码器": (text_encoders or [""], {
@@ -586,6 +615,39 @@ class DsaiH3TelaSampler:
                 "tooltip": "参考图/视频的 token 剪枝：codec 用 H.264 丢冗余（要 CodecOPSD LoRA），pcrg 免训练；长参考视频更快。"}),
             "潜空间降噪": ("FLOAT", {"default": 0.5, "min": 0.01, "max": 1.0, "step": 0.01, "tooltip":
                                     "接了「H3 Latent」才生效：越小越保留原 latent 的画面，越大越重新生成（0.3~0.6 常见）。"}),
+            # 新控件一律追加在最后：老工作流的 widgets_values 位置才不会错
+            "重制引导": ("BOOLEAN", {"default": False, "tooltip":
+                                    "打开后把「参考视频1」当动作硬引导（--remake）：要 viggle_remake 模型、恰好 1 段视频、至少 1 张参考图。"}),
+            "视频总帧数": ("INT", {"default": 0, "min": 0, "step": 1, "tooltip":
+                                  "接了线或填 >0 就覆盖「时长秒」：成片按这个帧数出（向下取到 17k+5，"
+                                  "不超过它）；0=用「时长秒」。"}),
+            "钉帧": ("STRING", {"default": "", "tooltip":
+                               "每张参考图钉到第几帧，逗号分隔，顺序对应参考图1…N：f0=钉到第0帧，none=不钉。"}),
+            "关键帧截止": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip":
+                                    "关键帧管到去噪进度的哪个比例（0~1）。0=不传；>0 时不能分窗。"}),
+            # ControlNet 通道：模型 + 控制素材（视频或图，二选一）+ 强度/起止
+            "ControlNet模型": (controlnets, {"tooltip":
+                                            "MiniMax-H3 Fun ControlNet-Union 权重（models/controlnet）。选「不用 ControlNet」就不生效。"}),
+            "ControlNet模型路径": ("STRING", {"default": "", "tooltip":
+                                             "ControlNet 权重不在 models/controlnet 时填绝对路径；填了就优先用它。"}),
+            "ControlNet控制视频": ("VIDEO", {"tooltip": "结构控制用的视频（比如白模/姿态视频），和「ControlNet控制图」二选一。"}),
+            "ControlNet控制图": ("IMAGE", {"tooltip": "结构控制用的单张图，和「ControlNet控制视频」二选一。"}),
+            "ControlNet强度": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05, "tooltip":
+                                        "ControlNet 的控制强度，0 = 不控制，越大越贴控制素材。"}),
+            "ControlNet起始": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip":
+                                        "从去噪进度的哪个比例开始施加控制（0~1），要 ≤ 结束。"}),
+            "ControlNet结束": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip":
+                                        "控制到去噪进度的哪个比例为止（0~1），要 ≥ 起始。"}),
+            # 参考修饰符 / 参考模块
+            "参考图修饰": ("STRING", {"default": "", "tooltip":
+                                     "加在每张参考图后面：<尺寸> 或 match 或 max，再加 w<范围>、prompt，用冒号连。"}),
+            "参考视频修饰": ("STRING", {"default": "", "tooltip":
+                                       "加在每段参考视频后面：<尺寸>、w<范围>、prompt，用冒号连（match/max 只对图有效）。"}),
+            "参考模块": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                   "每行一个参考模块 <名字或路径>[:强度[:份数]]（引擎 --refmod）。"}),
+            # CFG>1 时引擎强制要求负面提示词非空；留空就自动填默认的
+            "负面提示词": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                     "CFG>1 时引擎要求非空；留空自动填默认负面提示词。"}),
         }
         # 接力输入：接上一个节点出的 H3 潜空间，做二采/续画（引擎给了 --canvas 才用得上）
         optional["H3 Latent"] = ("LATENT", {
@@ -623,7 +685,19 @@ class DsaiH3TelaSampler:
                 参考音频1路径="", 参考音频2路径="", 参考音频3路径="",
                 模型路径="", 文本编码器路径="", 视频VAE路径="", 音频VAE路径="",
                 LoRA模式="分支 branch（推荐）", 回读帧数上限=0, 加速模式="标准（静态图，推荐）", 参考剪枝="不剪（默认）",
-                潜空间降噪=0.5, H3Latent=None):
+                潜空间降噪=0.5, H3Latent=None, 重制引导=False, 视频总帧数=0,
+                钉帧="", 关键帧截止=0.0,
+                ControlNet模型=CONTROLNET_NONE, ControlNet模型路径="",
+                ControlNet控制视频=None, ControlNet控制图=None,
+                ControlNet强度=1.0, ControlNet起始=0.0, ControlNet结束=1.0,
+                参考图修饰="", 参考视频修饰="", 参考模块="", 负面提示词="", **kwargs):
+        # 输入口叫「H3 Latent」（带空格），Python 形参不能带空格；ComfyUI 按输入名传关键字参数，
+        # 所以用 **kwargs 接住再映射到 H3Latent，否则一接线就 TypeError。
+        if H3Latent is None and kwargs.get("H3 Latent") is not None:
+            H3Latent = kwargs["H3 Latent"]
+        unknown = sorted(key for key in kwargs if key != "H3 Latent")
+        if unknown:
+            log(f"收到没认出来的参数（已忽略）：{'、'.join(unknown)}")
         work = Path(tempfile.mkdtemp(prefix="dsai_h3_tela_", dir=str(_temp_root())))
         progress = _comfy_progress()
         try:
@@ -636,10 +710,24 @@ class DsaiH3TelaSampler:
             sampler_name = SAMPLERS.get(采样器, 采样器)
             vram_choice = VRAM_BUDGETS.get(显存预算, 显存预算)
             audio_arg = AUDIO_MODES.get(声音, "generate")
+            remake = _as_bool(重制引导)
 
             width = backend.align_dimension(宽)
             height = backend.align_dimension(高)
             frames = backend.frames_for_seconds(时长秒)
+
+            # 「视频总帧数」：接了（>0）就按它出片，向下取到 17k+5，不超过输入视频的长度
+            total_frames = 0
+            if 视频总帧数 is not None and str(视频总帧数).strip().lower() not in ("", "none", "null"):
+                try:
+                    total_frames = int(视频总帧数)
+                except (TypeError, ValueError):
+                    raise backend.TelaError(f"「视频总帧数」的值看不懂：{视频总帧数!r}（要整数帧数）。")
+            if total_frames > 0:
+                frames = backend.frames_from_total(total_frames)
+                log(f"按「视频总帧数」{total_frames} 帧出片 → 实际 {frames} 帧"
+                    f"（{backend.seconds_for_frames(frames):.2f} 秒，引擎只认 17k+5 帧）；"
+                    f"「时长秒」{时长秒} 被它覆盖，不生效。")
 
             # 接了 H3 Latent：尺寸/帧数一律按 latent 走，用 --canvas 在它上面继续采样
             latent_canvas = None
@@ -656,6 +744,8 @@ class DsaiH3TelaSampler:
                                                backend.frames_for_seconds(时长秒)):
                     log(f"接了 H3 Latent：按 latent 的 {width}x{height}、{frames} 帧继续采样"
                         f"（宽/高/时长按 latent 走，降噪 {latent_canvas['denoise']:.2f}）")
+            if latent_canvas is not None and total_frames > 0:
+                log("同时接了「视频总帧数」和「H3 Latent」：帧数按 H3 Latent 走，「视频总帧数」不生效。")
 
             pictures = []
             for index, image in enumerate(
@@ -693,6 +783,46 @@ class DsaiH3TelaSampler:
             if short == "Ref2VA" and not (pictures or guides or ref_audios):
                 log("多模态参考没接任何参考 → 按文生视频（T2VA）跑")
 
+            # 重制引导：引擎能力、模式、画布互斥先在本地说清楚（模型/素材组合等权重解析完再校验）
+            if remake:
+                if not backend.supports_remake(executable):
+                    raise backend.TelaError(
+                        "这条 tela 引擎不支持「重制引导」（render 帮助里没有 --remake，0.6.1 起才有）。"
+                        "先用「dsai H3 Tela 引擎检测」把引擎装/更新到 0.6.1 或更新，或关掉「重制引导」。")
+                if short != "Ref2VA":
+                    raise backend.TelaError(
+                        f"重制引导要把「模式」选成「多模态参考（Ref2VA）」，现在是「{模式}」。")
+                if latent_canvas is not None:
+                    raise backend.TelaError(
+                        "重制引导不能和「H3 Latent」画布一起用（引擎会直接拒）：把 H3 Latent 的线拔掉。")
+
+            # 参考修饰符 / 参考模块：先解析出来，后面的校验和拼命令都要用
+            picture_mods = ""
+            guide_mods = ""
+            refmods = []
+            if (参考图修饰 or "").strip() or (参考视频修饰 or "").strip():
+                if not backend.supports_ref_modifiers(executable):
+                    raise backend.TelaError(
+                        "这条 tela 引擎不支持参考修饰符（render 帮助里没有 :prompt / :match 这类写法，0.6.1 起才有）。"
+                        "先更新引擎，或清空「参考图修饰 / 参考视频修饰」。")
+                if pictures:
+                    picture_mods = backend.normalize_ref_modifiers(参考图修饰 or "", kind="image")
+                elif (参考图修饰 or "").strip():
+                    log("填了「参考图修饰」但没接参考图：不生效。")
+                if guides:
+                    guide_mods = backend.normalize_ref_modifiers(参考视频修饰 or "", kind="video")
+                elif (参考视频修饰 or "").strip():
+                    log("填了「参考视频修饰」但没接参考视频：不生效。")
+            if (参考模块 or "").strip():
+                if not backend.supports_refmod(executable):
+                    raise backend.TelaError(
+                        "这条 tela 引擎不支持参考模块（render 帮助里没有 --refmod，0.6.1 起才有）。"
+                        "先更新引擎，或清空「参考模块」。")
+                refmods = backend.parse_refmods(参考模块)
+                if short != "Ref2VA":
+                    log(f"「参考模块」接在「{模式}」下：引擎没明说能不能用，"
+                        "报参考相关的错就改成「多模态参考（Ref2VA）」。")
+
             # 上次没退干净的 tela 会占着十几 GB 显存和内存：先提醒，再看还剩多少
             leftovers = backend.other_tela_processes()
             if leftovers:
@@ -711,14 +841,17 @@ class DsaiH3TelaSampler:
                     + ("上面那些残留的 tela 进程很可能就是它占的。" if leftovers else "")
                     + "请先关掉占显卡的程序（浏览器、游戏、其他生成工具），或等上一个任务结束。")
 
-            # 老引擎的「重制引导」输出不能比引导视频短；0.5.x 的参考视频走 --ref，只是参考，不再缩短输出
-            if guides and backend.uses_guide(executable, guides):
+            # 重制引导（--remake，或老引擎的 --guide）的输出不能比引导视频短；
+            # 0.5.x 的参考视频走 --ref，只是参考，不再缩短输出
+            hard_guide = remake or backend.uses_guide(executable, guides)
+            if guides and hard_guide:
                 guide_frames = min(backend.video_frames(g) for g in guides)
                 if guide_frames > 0 and frames > guide_frames:
                     fixed = backend.frames_at_most(guide_frames)
                     if fixed <= 0:
                         raise backend.TelaError(
-                            f"Guide video has only {guide_frames} frames; tela needs at least 22.")
+                            f"Guide video has only {guide_frames} frames; tela needs at least 22."
+                            + ("（重制引导的引导视频至少要 22 帧，换一段更长的）" if remake else ""))
                     log(f"参考视频只有 {guide_frames} 帧 → 时长自动改成 {fixed} 帧"
                         f"（{backend.seconds_for_frames(fixed):.2f} 秒）")
                     frames = fixed
@@ -733,6 +866,14 @@ class DsaiH3TelaSampler:
                 raise backend.TelaError(
                     "参考剪枝 codec 不能和分窗一起用（tela 会直接拒）：把「分段数量」改成 1 再跑，"
                         "或把参考剪枝改成 pcrg（免训练）或「不剪」。")
+            # ControlNet 和参考剪枝互斥（引擎会直接拒）：放在找 CodecOPSD LoRA 之前先说清楚，
+            # 免得先让人去下载 LoRA、装好以后才撞上「ControlNet 不支持 codec」
+            cn_selected = (ControlNet模型 not in (None, "", CONTROLNET_NONE)) \
+                or bool((ControlNet模型路径 or "").strip())
+            if cn_selected and ref_mode in ("pcrg", "codec"):
+                raise backend.TelaError(
+                    f"ControlNet 不支持参考剪枝 {ref_mode}（引擎会直接拒）："
+                    "把「参考剪枝」改回「不剪（默认）」，或把「ControlNet模型」改成「不用 ControlNet」。")
 
             weights = dict(
                 checkpoint=backend.resolve_weight("diffusion_models", 模型, 模型路径),
@@ -741,6 +882,9 @@ class DsaiH3TelaSampler:
                 audio_vae=backend.resolve_weight("vae", 音频VAE, 音频VAE路径),
             )
             backend.validate_checkpoint_for_video(weights["checkpoint"], short)
+            if remake:
+                backend.validate_remake(weights["checkpoint"], pictures=pictures, guides=guides,
+                                         frames=frames, refmods=refmods)
 
             # LoRA：旧槽位（已弃用，老工作流还在用）+ 别的加载节点接进来的 LoRA 栈，一起挂
             requested = []
@@ -829,6 +973,144 @@ class DsaiH3TelaSampler:
                         "把系统临时目录指到纯英文路径。")
             except OSError as error:
                 log(f"写提示词文件失败（{error}），改走命令行传提示词。")
+            # CFG>1 时引擎强制要求非空的负面提示词（--cfg > 1.0 requires a non-empty --prompt-neg）
+            prompt_neg = str(负面提示词 or "").strip()
+            if float(CFG) > 1.0 and not prompt_neg:
+                prompt_neg = DEFAULT_NEGATIVE_PROMPT
+                log("CFG>1 时引擎要求非空的负面提示词：已自动填默认负面提示词，"
+                    "想自己控制就填「负面提示词」。")
+            # 负面提示词同理：中文不能直接放命令行（tela 按 UTF-8 读 argv），也写成 @文件 传。
+            # 引擎帮助原文：--prompt-neg <text|@file>
+            prompt_neg_arg = prompt_neg
+            if prompt_neg:
+                neg_file = work / "prompt_neg.txt"
+                try:
+                    neg_file.write_text(prompt_neg, encoding="utf-8", newline="\n")
+                    if str(neg_file).isascii():
+                        prompt_neg_arg = "@" + str(neg_file)
+                    else:
+                        log("临时目录不是纯英文路径，负面提示词只能直接放命令行；tela 读不了中文时，"
+                            "把系统临时目录指到纯英文路径。")
+                except OSError as error:
+                    log(f"写负面提示词文件失败（{error}），改走命令行传负面提示词。")
+            if remake:
+                # 引擎没有明说这些能不能和 --remake 一起用：插件不拦，只提醒，出错时知道先关哪个
+                if audio_arg == "forced":
+                    log("重制引导 + 沿用参考原声：引擎只保证引导视频自带音轨时能用，"
+                        "报声音相关的错就把「声音」改成「生成声音」。")
+                if ref_mode != "full":
+                    log(f"重制引导 + 参考剪枝 {ref_mode}：引擎没明说能不能一起用，报参考相关的错就改回「不剪」。")
+                if loras:
+                    log("重制引导用的是 viggle_remake 基底：LoRA 是给 ref2va/fl2va 做的，"
+                        "引擎没明说能不能挂，出图不对就先摘掉 LoRA。")
+                if window_frames > 0:
+                    log("重制引导 + 分窗：引擎没明说能不能一起用，报窗口相关的错就把「分段数量」改成 1。")
+            # 钉帧：每张参考图钉到成片某一帧（引擎 --pins），配「关键帧截止」（--keyframe-until）
+            pins_text = ""
+            if 钉帧 is not None and str(钉帧).strip():
+                if not backend.supports_pins(executable):
+                    raise backend.TelaError(
+                        "这条 tela 引擎不支持「钉帧」（render 帮助里没有 --pins，0.6.1 起才有）。"
+                        "先用「dsai H3 Tela 引擎检测」把引擎装/更新到 0.6.1 或更新，或清空「钉帧」。")
+                pins = backend.parse_pins(钉帧, len(pictures), first_frame=first)
+                if pins is not None:
+                    beyond = [p for p in pins if p is not None and p >= frames]
+                    if beyond:
+                        # 引擎是硬错误（pin N must be in [0, 帧数)），等权重加载完才报不如现在就拦下；
+                        # 提示按帧数真正的来源给：视频总帧数 / 引导视频长度 / 时长秒
+                        source = ("「视频总帧数」" if total_frames > 0 else
+                                  "引导视频的长度" if hard_guide and guides else "「时长秒」")
+                        raise backend.TelaError(
+                            f"钉帧帧号 {beyond} 不小于成片帧数 {frames}（引擎会直接拒：pin N must be in [0, {frames})）："
+                            f"把帧号改小，或把{source}调大。")
+                    pins_text = backend.format_pins(pins)
+            keyframe_until = 0.0
+            if 关键帧截止 is not None and str(关键帧截止).strip().lower() not in ("", "none", "null"):
+                keyframe_until = backend.validate_keyframe_until(关键帧截止)
+                if keyframe_until > 0:
+                    if not backend.supports_keyframe_until(executable):
+                        raise backend.TelaError(
+                            "这条 tela 引擎不支持「关键帧截止」（render 帮助里没有 --keyframe-until）。")
+                    if window_frames > 0:
+                        raise backend.TelaError(
+                            "「关键帧截止」>0 不能和分窗一起用（引擎会直接拒）："
+                            "把「分段数量」改成 1，或把「关键帧截止」改回 0。")
+                    if not pins_text:
+                        log("「关键帧截止」>0 但没填「钉帧」：没有关键帧时它不生效。")
+            if remake and pins_text:
+                # 不管有没有填「关键帧截止」：钉帧和重制引导同时开时，引擎没明说能不能一起用
+                log("钉帧 + 重制引导：引擎没明说两者能不能一起用，报关键帧相关的错就先把「钉帧」清空。")
+            # ControlNet 通道：--controlnet <file[:strength[:start[:end]]]> + --control <image|video>
+            controlnet_arg = ""
+            control_arg = ""
+            cn_chosen = "" if ControlNet模型 in (None, "", CONTROLNET_NONE) else str(ControlNet模型)
+            cn_override = (ControlNet模型路径 or "").strip()
+            if cn_chosen or cn_override:
+                cn_path = backend.resolve_weight("controlnet", cn_chosen, cn_override)
+                controlnet_arg = backend.format_controlnet(cn_path, ControlNet强度, ControlNet起始, ControlNet结束)
+            if ControlNet控制视频 is not None and ControlNet控制图 is not None:
+                raise backend.TelaError(
+                    "ControlNet 的控制素材只能给一个：「ControlNet控制视频」和「ControlNet控制图」不能同时接。")
+            control_file = None
+            if ControlNet控制视频 is not None:
+                control_file = _video_to_file(ControlNet控制视频, work, "control_video", "ControlNet控制视频")
+            elif ControlNet控制图 is not None:
+                control_file = _save_image(ControlNet控制图, work / "control_image.png", "ControlNet控制图")
+            if controlnet_arg or control_file is not None:
+                if not backend.supports_controlnet(executable):
+                    raise backend.TelaError(
+                        "这条 tela 引擎不支持 ControlNet（render 帮助里没有 --controlnet / --control）。"
+                        "先用「dsai H3 Tela 引擎检测」把引擎装/更新到 0.6.1 或更新，或关掉 ControlNet。")
+                if not controlnet_arg:
+                    raise backend.TelaError(
+                        "接了 ControlNet 的控制素材，但没选 ControlNet 模型（引擎：--control needs --controlnet <file>）。")
+                if control_file is None:
+                    raise backend.TelaError(
+                        "选了 ControlNet 模型，但没接控制素材：把白模/姿态视频接到「ControlNet控制视频」，"
+                        "或接一张图到「ControlNet控制图」。")
+                if latent_canvas is not None:
+                    raise backend.TelaError(
+                        "ControlNet 不能和「H3 Latent」画布一起用（引擎会直接拒）：把 H3 Latent 的线拔掉。")
+                if window_frames > 0:
+                    raise backend.TelaError(
+                        "ControlNet 不支持分窗（引擎会直接拒）：把「分段数量」改成 1；"
+                        "引擎自己判定需要分窗时也会拒，那时降低分辨率或时长、或调高显存预算。")
+                if ref_mode == "pcrg":
+                    raise backend.TelaError(
+                        "ControlNet 不支持参考剪枝 pcrg（引擎会直接拒）：把「参考剪枝」改回「不剪（默认）」。")
+                if ref_mode == "codec":
+                    raise backend.TelaError(
+                        "ControlNet 不支持 CodecOPSD 的 :ref LoRA（引擎会直接拒）：把「参考剪枝」改回「不剪（默认）」。")
+                backend.validate_controlnet_checkpoint(weights["checkpoint"])
+                if "pruned" not in weights["checkpoint"].name.lower():
+                    log(f"引擎要求 ControlNet 配 pruned 的 H3 模型（adaln_t_table 要对得上），"
+                        f"现在选的 {weights['checkpoint'].name} 名字里没有 pruned，出错就换模型。")
+                if "controlnet" not in cn_path.name.lower():
+                    log(f"ControlNet 权重 {cn_path.name} 名字里没有 controlnet：引擎只认 MiniMax-H3 Fun ControlNet-Union 的 pruned 文件。")
+                if remake or pins_text:
+                    log("ControlNet + 重制引导/钉帧：引擎没明说能不能一起用，报控制相关的错就先关掉其中一个。")
+                if backend.native_available(executable) and not _force_cli():
+                    log("引擎的原生接口结构里没有 control 输入，ControlNet 可能只能走命令行；"
+                        "报错就设环境变量 H3_TELA_CLI=1 再跑。")
+                control_arg = str(control_file)
+            # 带 prompt 修饰（只进提示词编码器、跳过 VAE latent）的参考，和几个模式的冲突
+            picture_prompt = "prompt" in picture_mods.split(":")
+            guide_prompt = "prompt" in guide_mods.split(":")
+            if picture_prompt or guide_prompt:
+                if remake:
+                    raise backend.TelaError(
+                        "重制引导要求每张参考都有 VAE latent：带 prompt 修饰的参考会被引擎拒。"
+                        "把「参考图修饰 / 参考视频修饰」里的 prompt 去掉，或关掉「重制引导」。")
+                if guide_prompt and ref_mode == "pcrg":
+                    raise backend.TelaError(
+                        "参考剪枝 pcrg 要读第一段引导视频的 VAE latent：这段视频不能带 prompt 修饰。"
+                        "去掉「参考视频修饰」里的 prompt，或把「参考剪枝」改回「不剪（默认）」。")
+                if guide_prompt and audio_arg == "forced" and guides:
+                    raise backend.TelaError(
+                        "沿用参考原声需要引导视频带声音：带 prompt 修饰的引导视频没有 VAE 音轨，引擎会拒。"
+                        "去掉「参考视频修饰」里的 prompt，或把「声音」改成「生成声音」。")
+                if picture_prompt and pins_text:
+                    log("带 prompt 修饰的参考图被钉帧时，引擎会把它当成 VAE 关键帧（不再是「只进提示词」）。")
             args = backend.build_command(
                 executable=executable, prompt=prompt_arg, mode=short,
                 width=width, height=height, frames=frames, steps=int(步数),
@@ -838,7 +1120,11 @@ class DsaiH3TelaSampler:
                 first_frame=first, last_frame=last,
                 window_frames=window_frames, window_overlap=window_overlap,
                 window_blend=window_blend, window_rope=window_rope, speed_flags=speed_flags,
-                ref_tokens=ref_mode, **weights,
+                ref_tokens=ref_mode, remake=remake,
+                pins=pins_text, keyframe_until=keyframe_until,
+                controlnet=controlnet_arg, control=control_arg,
+                picture_mods=picture_mods, guide_mods=guide_mods, refmods=refmods,
+                prompt_neg=prompt_neg_arg, **weights,
             )
             if latent_canvas is not None:
                 args.extend(["--canvas", str(latent_canvas["path"]),
@@ -851,6 +1137,15 @@ class DsaiH3TelaSampler:
             state = {"pct": 0, "ticks": 0}
             latent_result = None
             use_native = backend.native_available(executable) and not _force_cli()
+            if use_native and (picture_mods or guide_mods):
+                log("参考修饰符（:match / :max / :w… / :prompt）只有命令行模式能传给引擎："
+                    "这次走命令行，video_latent 会是空的。")
+                use_native = False
+            if use_native:
+                probe_ok, probe_why = backend.native_probe(executable, env=plan["env"])
+                if not probe_ok:
+                    log(f"原生接口用不了（{probe_why}），改走命令行模式：这次的 video_latent 会是空的。")
+                    use_native = False
             engine_abi = info[1] if info else 0
             if use_native and engine_abi < 5 and len(ref_audios) > 1:
                 # abi v4 的输入结构只有一轨音频，多段参考音频只能交给 CLI（这次的潜空间就拿不到）
@@ -888,7 +1183,8 @@ class DsaiH3TelaSampler:
                         executable=executable, args=args, prompt=提示词,
                         width=width, height=height, frames=frames, seed=int(种子), cfg=float(CFG),
                         output=output, log_path=work / "tela.log", env=plan["env"],
-                        progress=tick_native, read_limit=read_limit, work=work)
+                        progress=tick_native, read_limit=read_limit, work=work,
+                        prompt_neg=prompt_neg)
                 except BaseException as error:
                     kept = None
                     try:
@@ -1025,6 +1321,19 @@ def sanitize_node_inputs(inputs: dict, spec: dict) -> list[str]:
                 replacement = _default_of(options)
                 inputs[name] = "" if replacement is None else replacement
                 changes.append(f"「{name}」是空值 → 用默认「{inputs[name]}」")
+            elif kind == "BOOLEAN":
+                # 开关：批处理工具会写成字符串（"true"/"false"/"0"），空值按默认
+                if isinstance(value, str):
+                    text = value.strip().lower()
+                    if text in ("true", "1", "yes", "on", "是", "开"):
+                        inputs[name] = True
+                        changes.append(f"「{name}」是字符串 {value!r} → 按开处理")
+                    elif _is_blank(value) or text in ("false", "0", "no", "off", "否", "关"):
+                        inputs[name] = False
+                        changes.append(f"「{name}」是字符串 {value!r} → 按关处理")
+                elif _is_blank(value):
+                    inputs[name] = bool(_default_of(options))
+                    changes.append(f"「{name}」是空值 → 用默认 {inputs[name]}")
             elif _is_blank(value):                           # 连线型输入的空值
                 del inputs[name]
                 changes.append(f"「{name}」是空值 → 按没接线处理")

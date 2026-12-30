@@ -195,7 +195,11 @@ def _windows_proxy() -> str | None:
 
 def _opener(no_redirect: bool = False):
     proxy = _windows_proxy()
-    handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {})]
+    handlers = []
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    # 没读到 Windows 系统代理时不注册 ProxyHandler：urllib 默认那个会读 HTTP_PROXY / HTTPS_PROXY
+    # 环境变量，显式传 {} 反而把它们屏蔽掉（只设环境变量代理的机器会连不上）。
     if no_redirect:
         handlers.append(_NoRedirect())
     return urllib.request.build_opener(*handlers)
@@ -487,12 +491,29 @@ _install_lock = threading.Lock()
 
 
 class _InstallFileLock:
-    """跨进程锁：ComfyUI 启动和 install.py 同时跑时，別一起往同一个 zip 里写。"""
+    """跨进程锁：ComfyUI 启动和 install.py 同时跑时，別一起往同一个 zip 里写。
 
-    def __init__(self, path: Path, wait_seconds: int = 1800):
+    must_hold=True（「安装或更新」）时一定等到拿到锁：没拿到锁就动手，两个进程会同时写同一个
+    压缩包和解压目录。拿到锁以后起一个心跳线程定时刷新锁文件的 mtime，免得下载超过 30 分钟
+    被别的进程当成「上次装崩了留下的锁」删掉。
+    """
+
+    HEARTBEAT_SECONDS = 60
+
+    def __init__(self, path: Path, wait_seconds: int = 1800, must_hold: bool = False):
         self.path = path
         self.held = False
         self.wait_seconds = wait_seconds
+        self.must_hold = must_hold
+        self._stop = threading.Event()
+        self._beat: threading.Thread | None = None
+
+    def _heartbeat(self) -> None:
+        while not self._stop.wait(self.HEARTBEAT_SECONDS):
+            try:
+                os.utime(self.path, None)
+            except OSError:
+                return
 
     def __enter__(self):
         deadline = time.time() + self.wait_seconds
@@ -504,6 +525,8 @@ class _InstallFileLock:
                 finally:
                     os.close(fd)
                 self.held = True
+                self._beat = threading.Thread(target=self._heartbeat, name="dsai-h3-tela-lock", daemon=True)
+                self._beat.start()
                 return self
             except FileExistsError:
                 try:
@@ -516,7 +539,7 @@ class _InstallFileLock:
                     except OSError:
                         pass
                     continue
-                if find_executable() is not None:  # 别的进程已经装好了，不用等
+                if not self.must_hold and find_executable() is not None:  # 别的进程已经装好了，不用等
                     return self
                 if time.time() > deadline:
                     raise RuntimeError("Another process is installing tela and it has been 30 minutes; "
@@ -524,6 +547,10 @@ class _InstallFileLock:
                 time.sleep(3)
 
     def __exit__(self, *exc):
+        self._stop.set()
+        if self._beat is not None:
+            self._beat.join(timeout=5)
+            self._beat = None
         if self.held:
             try:
                 self.path.unlink()
@@ -552,12 +579,30 @@ def ensure_runtime(force_update: bool = False, progress=None) -> Path:
             else:
                 log("查不到最新版本号（网络问题），按更新处理")
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        with _InstallFileLock(RUNTIME_DIR / "install.lock") as lock:
-            if not lock.held and not force_update:
+        with _InstallFileLock(RUNTIME_DIR / "install.lock", must_hold=force_update) as lock:
+            if not lock.held:
+                # 没拿到锁 = 别的进程正在装（或刚装完）。无论如何都不能再并发写同一个压缩包和解压目录。
                 existing = find_executable()   # 等的这段时间别人装完了
                 if existing is not None:
                     return existing
+                raise RuntimeError(
+                    "另一个进程正在安装 tela 引擎，这次没有动手（并发写同一个压缩包会把引擎装坏）。"
+                    f"等它装完再点一次，或删掉锁文件后重试：{RUNTIME_DIR / 'install.lock'}")
             return _install_locked(progress)
+
+
+def _rename_with_retry(source: Path, target: Path) -> None:
+    """Windows 上目标位置的 DLL 可能短暂被占用：重试几次再放弃。"""
+    last: OSError | None = None
+    for delay in (0, 0.2, 0.5, 1.0, 2.0):
+        if delay:
+            time.sleep(delay)
+        try:
+            source.rename(target)
+            return
+        except OSError as error:
+            last = error
+    raise last
 
 
 def _install_locked(progress) -> Path:
@@ -566,18 +611,23 @@ def _install_locked(progress) -> Path:
         raise RuntimeError("Automatic install supports Windows x64 / Linux x86_64 only; set TELA_EXECUTABLE manually.")
 
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    for stale in RUNTIME_DIR.glob(".replaced-*"):     # 上次换目录没删干净的旧引擎（拿不到锁说明没人在装）
+        shutil.rmtree(stale, ignore_errors=True)
     downloads = RUNTIME_DIR / "downloads"
     downloads.mkdir(parents=True, exist_ok=True)
-    archive = downloads / name
+    archive = downloads / name          # 下载 / 校验 / 删除都只动 downloads 里这份副本
 
-    # 用户按 README 手动放包：插件根目录或 .runtime 下同名包直接用
-    manual_archive = False
-    for manual in (PLUGIN_DIR / name, RUNTIME_DIR / name):
-        if manual.is_file() and not archive.is_file():
-            archive = manual
-            manual_archive = True
-            log(f"用现成的压缩包：{archive}")
-            break
+    # 用户按 README 手动放的包（插件根目录或 .runtime 下同名 zip）：只读，绝不删改。
+    # downloads 里没有完整包时才用它；用之前先复制一份到 downloads，原包原样留着。
+    manual = next((candidate for candidate in (PLUGIN_DIR / name, RUNTIME_DIR / name)
+                   if candidate.is_file() and candidate != archive), None)
+    if manual is not None and not _looks_complete(archive):
+        if _looks_complete(manual):
+            log(f"用现成的压缩包：{manual}")
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(manual, archive)
+        else:
+            log(f"手动放的包看起来不完整，先留着不动：{manual}；改为自动下载官方包。")
 
     url = latest_url(name)
     have = archive.stat().st_size if archive.is_file() else 0
@@ -616,32 +666,39 @@ def _install_locked(progress) -> Path:
             f"Put the official {name} into {PLUGIN_DIR} and restart ComfyUI.")
     version, abi = identity
     destination = _runtime_dir_for(version)
+    # 旧目录先改名挪开，不在原地删：渲染中的进程还占着 tela.exe / tela.dll 时，rmtree 会先删掉
+    # 没被占用的文件再报错，留下一个残破的引擎。备份名不能以 tela- 开头
+    # （find_executable 会 glob("tela-*/bin/…") 把它当成引擎）。
+    replaced = None
     if destination.exists():
+        replaced = RUNTIME_DIR / f".replaced-{version}-{os.getpid()}"
+        if replaced.exists():
+            shutil.rmtree(replaced, ignore_errors=True)
         try:
-            shutil.rmtree(destination)
+            destination.rename(replaced)
         except OSError as error:
             shutil.rmtree(staging, ignore_errors=True)
             raise RuntimeError(
-                f"Could not remove the old tela folder ({error}). Wait for running jobs to finish, then retry.") from error
+                f"Could not move the old tela folder aside ({error}). "
+                "Wait for running jobs to finish, then retry.") from error
     try:
-        staging.rename(destination)
-    except OSError:                            # Windows 上 DLL 可能短暂被占用
-        for delay in (0.2, 0.5, 1.0, 2.0):
-            time.sleep(delay)
+        _rename_with_retry(staging, destination)
+    except OSError:
+        if replaced is not None and not destination.exists():
             try:
-                staging.rename(destination)
-                break
+                replaced.rename(destination)      # 新目录没装上：把旧目录改回去，别留一个残破的引擎
             except OSError:
-                continue
-        else:
-            raise
+                pass
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if replaced is not None:
+        shutil.rmtree(replaced, ignore_errors=True)   # 旧目录用完再删；还被占用就留着，下次安装再清
     exe = destination / "bin" / exe_name()
     activate(exe, version, abi)
-    if not manual_archive:                     # 只删自己下的包；用户手动放的留着
-        try:
-            archive.unlink()
-        except OSError:
-            pass
+    try:                                       # downloads 里这份副本用完就删；手动放的原包不动
+        archive.unlink()
+    except OSError:
+        pass
     log(f"tela {version} (abi v{abi}) 装好了：{exe}")
     return exe
 

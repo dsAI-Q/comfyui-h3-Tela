@@ -54,6 +54,20 @@ def frames_at_most(value: int) -> int:
     return 17 * ((value - 5) // 17) + 5
 
 
+def frames_from_total(value: int) -> int:
+    """「视频总帧数」→ 引擎认的帧数：向下取到 17k+5，绝不超过输入值。
+
+    输入视频有多少帧就出多少（引擎只能 17k+5），所以向下取；0 表示没接，按「时长秒」算。
+    """
+    value = int(value)
+    if value <= 0:
+        return 0
+    frames = frames_at_most(value)
+    if frames <= 0:
+        raise TelaError(f"视频总帧数只有 {value} 帧，引擎至少要 22 帧（17k+5 对齐）。")
+    return frames
+
+
 def frames_for_seconds(seconds: float) -> int:
     return align_frames(int(round(float(seconds) * H3_FPS)))
 
@@ -477,6 +491,30 @@ def validate_forced_audio(guides=(), ref_audios=()) -> None:
                         "请用「生成声音」，或改接 1 路参考音频。")
 
 
+def validate_remake(checkpoint: Path, pictures=(), guides=(), frames: int = 0, refmods=()) -> None:
+    """重制引导（--remake）的组合校验。
+
+    引擎的原文报错（remake mode requires ...）要等加载完 19 GB 权重才抛出来，
+    这里先在本地挡掉，并用中文说清楚该改哪个控件。
+    """
+    pictures = list(pictures)
+    guides = list(guides)
+    name = Path(checkpoint).name.lower()
+    if "viggle_remake" not in name:
+        raise TelaError(
+            f"重制引导要用 viggle_remake_* 的模型，现在选的是 {Path(checkpoint).name}。"
+            "把「模型」换成 viggle_remake_swap_pruned_int8_convrot（换人）"
+            "或 viggle_remake_edit_pruned_int8_convrot。")
+    if len(guides) != 1:
+        raise TelaError(
+            f"重制引导必须恰好接 1 段参考视频当引导（现在 {len(guides)} 段）："
+            "把白模/动作视频接到「参考视频1」，其余参考视频先拔掉。")
+    if not pictures and not list(refmods):
+        raise TelaError("重制引导至少要接 1 张参考图（或 1 个参考模块），决定成片里的人物和画面。")
+    if int(frames) < 5:
+        raise TelaError("重制引导只能出视频（引擎要求至少 5 帧）。")
+
+
 # ------------------------------------------------------------- lora stack
 
 LORA_SKIP_NAMES = {"", "none", "null", "不挂 lora"}
@@ -646,6 +684,199 @@ def uses_guide(executable: Path, guides) -> bool:
     return len(list(guides)) == 1 and "--guide" in cached_help(executable)
 
 
+def supports_remake(executable: Path) -> bool:
+    """引擎是否支持「重制引导」（--remake）。
+
+    0.6.1 把旧的 --guide 换成了 --remake：引导视频仍然走 --ref，靠 --remake on 打开重制模式。
+    """
+    return "--remake" in (cached_help(executable) or "")
+
+
+def supports_pins(executable: Path) -> bool:
+    """引擎是否支持「钉帧」（--pins，0.6.1 起）。"""
+    return "--pins" in (cached_help(executable) or "")
+
+
+def supports_keyframe_until(executable: Path) -> bool:
+    """引擎是否支持「关键帧截止」（--keyframe-until，0.6.1 起）。"""
+    return "--keyframe-until" in (cached_help(executable) or "")
+
+
+def supports_controlnet(executable: Path) -> bool:
+    """引擎是否支持 ControlNet（--controlnet + --control）。
+
+    注意 --controlnet 这个词本身就含 --control，必须按独立参数名匹配，否则会把
+    「只有 --controlnet、没有 --control」误判成支持。
+    """
+    text = cached_help(executable) or ""
+    return "--controlnet" in text and re.search(r"--control(?!net)", text) is not None
+
+
+def format_controlnet(path: Path, strength: float = 1.0, start: float = 0.0, end: float = 1.0) -> str:
+    """ControlNet 参数串：<file>[:strength[:start[:end]]]。
+
+    引擎要求：strength 有限且 >= 0；0 <= start <= end <= 1。整段（0~1）时不传 start/end。
+    """
+    strength = float(strength)
+    if not math.isfinite(strength) or strength < 0:
+        raise TelaError(f"ControlNet 强度必须是不小于 0 的数，现在是 {strength!r}。")
+    start, end = float(start), float(end)
+    if not (0.0 <= start <= end <= 1.0):
+        raise TelaError(f"ControlNet 的起始/结束必须在 0~1 且起始 ≤ 结束，现在是 {start:g} ~ {end:g}。")
+    text = f"{path}:{strength:g}"
+    if start != 0.0 or end != 1.0:
+        text += f":{start:g}:{end:g}"
+    return text
+
+
+def supports_ref_modifiers(executable: Path) -> bool:
+    """引擎是否支持参考修饰符（--ref <path>[:<size>|:match|:max][:w<range>][:prompt]）。"""
+    return ":prompt" in (cached_help(executable) or "")
+
+
+def supports_refmod(executable: Path) -> bool:
+    """引擎是否支持参考模块（--refmod <name|path>[:strength[:copies]]）。"""
+    return "--refmod" in (cached_help(executable) or "")
+
+
+_MOD_WINDOW = re.compile(r"^w\d+(?:-\d+|,\d+)?$", re.IGNORECASE)
+
+
+def normalize_ref_modifiers(text: str, kind: str = "image") -> str:
+    """把「参考修饰」文本整理成引擎要的 <size>[:w<range>][:prompt]（不带开头的冒号）。
+
+    kind=image/video：:match 和 :max 只对图片有效（引擎原文：image-only）。
+    顺序按引擎语法重排：尺寸/模式 → 窗口 → prompt。
+    """
+    raw = [token.strip() for token in str(text).replace("：", ":").split(":") if token.strip()]
+    if not raw:
+        return ""
+    size = window = ""
+    prompt = False
+    for token in raw:
+        low = token.lower()
+        if low == "prompt":
+            if prompt:
+                raise TelaError("参考修饰里写了两次 prompt。")
+            prompt = True
+            continue
+        if _MOD_WINDOW.match(low):
+            if window:
+                raise TelaError(f"参考修饰里写了两个窗口范围（{window} 和 {token}）。")
+            window = low
+            continue
+        if low in ("match", "max") and kind != "image":
+            raise TelaError(f":{low} 只对参考图有效（引擎原文：image-only），参考视频不能加。")
+        if size:
+            raise TelaError(f"参考修饰里写了两个尺寸/模式（{size} 和 {token}）：尺寸、match、max 只能选一个。")
+        if any(ch in token for ch in " \t\\/") or len(token) > 32:
+            raise TelaError(f"参考修饰条目「{token}」看不懂：写 <尺寸>、match、max、w<范围> 或 prompt。")
+        size = low
+    return ":".join(part for part in (size, window, "prompt" if prompt else "") if part)
+
+
+def strip_ref_modifiers(text: str) -> str:
+    """从 --ref 的参数里把尾部修饰符切掉，只留路径（原生接口按扩展名分类时用）。"""
+    value = str(text)
+    match = re.match(
+        r"^(.*?\.(?:png|jpe?g|webp|bmp|mp4|mov|mkv|webm|avi|wav|mp3|flac|ogg|m4a|aac))(?::.*)?$",
+        value, re.IGNORECASE)
+    return match.group(1) if match else value
+
+
+_REFMOD = re.compile(r"^(.*?)(?::(-?\d+(?:\.\d+)?))?(?::(\d+))?$")
+
+
+def parse_refmods(text: str) -> list[str]:
+    """「参考模块」文本 → 引擎的 --refmod 条目（每行一个 <name|path>[:strength[:copies]]）。"""
+    entries: list[str] = []
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _REFMOD.match(line)
+        head = (match.group(1) or "").strip() if match else line
+        if not head:
+            raise TelaError(f"参考模块条目「{line}」看不懂：写 <名字或路径>[:强度[:份数]]。")
+        strength = match.group(2) if match else None
+        copies = match.group(3) if match else None
+        if copies is not None and strength is None:
+            raise TelaError(f"参考模块条目「{line}」：份数前面必须先写强度。")
+        if re.match(r"^[A-Za-z]:[\\/]", head) or "\\" in head or "/" in head:
+            if not Path(head).is_file():
+                raise TelaError(f"参考模块的权重文件找不到：{head}")
+        entry = head
+        if strength is not None:
+            entry += f":{float(strength):g}"
+        if copies is not None:
+            entry += f":{int(copies)}"
+        entries.append(entry)
+    return entries
+
+
+def validate_controlnet_checkpoint(checkpoint: Path) -> None:
+    """ControlNet 的控制块只跑 dit=int8 / bf16；INT4 / NVFP4 基底引擎会直接拒。"""
+    name = Path(checkpoint).name.lower()
+    if any(token in name for token in ("int4", "nvfp4", "w4a4", "w4a8")):
+        raise TelaError(
+            f"ControlNet 的控制块只支持 INT8 / BF16 的 DiT，现在选的模型是 {Path(checkpoint).name}（INT4/NVFP4 系）。"
+            "换成一个 int8 的 pruned 模型，比如 minimax_h3_ref2va_pruned_int8_convrot.safetensors。")
+
+
+def parse_pins(text: str, picture_count: int, first_frame=None) -> list[int | None] | None:
+    """把「钉帧」文本解析成每张参考图一个帧号（None = 这张不钉）。
+
+    引擎格式：--pins <""|f0,none,...>，条目数必须等于参考图数量。
+    返回 None 表示不用传 --pins（没填，或全是 none）。
+    """
+    raw = [token.strip() for token in str(text).replace("，", ",").replace(" ", ",").split(",")
+           if token.strip()]
+    if not raw:
+        return None
+    if len(raw) != int(picture_count):
+        raise TelaError(
+            f"钉帧要每张参考图写一个条目：现在 {len(raw)} 个条目、{picture_count} 张参考图。"
+            "顺序对应参考图1…N，写 f<帧号>（比如 f0、f12）或 none。")
+    pins: list[int | None] = []
+    for token in raw:
+        low = token.lower()
+        if low == "none":
+            pins.append(None)
+            continue
+        number = low[1:] if low.startswith("f") else low
+        try:
+            index = int(number)
+        except ValueError:
+            raise TelaError(f"钉帧条目「{token}」看不懂：写 f<帧号>（比如 f0、f12）或 none。") from None
+        if index < 0:
+            raise TelaError(f"钉帧帧号不能是负数：「{token}」。")
+        if index == 0 and first_frame is not None:
+            raise TelaError("钉帧 f0 会和「首帧」冲突：把首帧拔掉，或改成别的帧号。")
+        pins.append(index)
+    used = [p for p in pins if p is not None]
+    if len(set(used)) != len(used):
+        raise TelaError(f"钉帧帧号重复了：{used}。每张参考图要钉不同的帧。")
+    if not used:
+        return None                       # 引擎：全 none 就别传 --pins
+    return pins
+
+
+def format_pins(pins: list[int | None]) -> str:
+    """解析好的钉帧 → 引擎要的文本（f0,none,f12）。"""
+    return ",".join("none" if p is None else f"f{p}" for p in pins)
+
+
+def validate_keyframe_until(value) -> float:
+    """「关键帧截止」必须在 0~1 之间。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise TelaError(f"「关键帧截止」的值看不懂：{value!r}（要 0~1 的小数）。") from None
+    if not 0.0 <= number <= 1.0:
+        raise TelaError(f"「关键帧截止」必须在 0~1 之间，现在是 {number:g}。")
+    return number
+
+
 def build_command(
     *, executable: Path, prompt: str, mode: str, width: int, height: int, frames: int,
     steps: int, seed: int, sampler: str, cfg: float, audio: str, vram_budget: str,
@@ -657,6 +888,15 @@ def build_command(
     window_blend: str = "auto", window_rope: str = "local",
     speed_flags: list[str] = (),
     ref_tokens: str = "full",
+    remake: bool = False,
+    pins: str = "",
+    keyframe_until: float = 0.0,
+    controlnet: str = "",
+    control: str = "",
+    picture_mods: str = "",
+    guide_mods: str = "",
+    refmods: list[str] = (),
+    prompt_neg: str = "",
 ) -> list[str]:
     helpers = cached_help(executable)
     if "--checkpoint" not in helpers:
@@ -679,6 +919,12 @@ def build_command(
         "--vram-budget", vram_budget, "--preview", "off",
         "-o", str(output),
     ]
+    if prompt_neg:
+        if "--prompt-neg" not in helpers:
+            raise TelaError(
+                "这条 tela 引擎不支持负面提示词（render 帮助里没有 --prompt-neg）："
+                "把 CFG 调回 1.0，或用「引擎检测」更新引擎。")
+        args.extend(["--prompt-neg", prompt_neg])
     if lora:
         for path, strength, kind in lora:
             args.extend(["--lora", f"{path}:{strength:g}:{kind}"])
@@ -686,15 +932,18 @@ def build_command(
         args.extend(["--lora", "none"])
 
     for picture in pictures:
-        args.extend(["--ref", str(picture)])
+        args.extend(["--ref", str(picture) + (f":{picture_mods}" if picture_mods else "")])
     for index, guide in enumerate(guides):
-        # 只有一个视频且引擎支持 --guide 时按重制引导传，多个视频走 --ref
-        if index == 0 and len(guides) == 1 and has_guide:
-            args.extend(["--guide", str(guide)])
+        # 只有一个视频且引擎支持 --guide 时按重制引导传，多个视频走 --ref。
+        # 0.6.1 的重制引导（--remake）要求引导视频仍然走 --ref，所以 remake 时不走 --guide。
+        if index == 0 and len(guides) == 1 and has_guide and not remake:
+            args.extend(["--guide", str(guide)])          # 老引擎的 --guide 不吃修饰符
         else:
-            args.extend(["--ref", str(guide)])
+            args.extend(["--ref", str(guide) + (f":{guide_mods}" if guide_mods else "")])
     for ref_audio in ref_audios:
         args.extend(["--ref", str(ref_audio)])
+    for entry in refmods:
+        args.extend(["--refmod", entry])
     if first_frame is not None:
         args.extend(["--first-frame", str(first_frame)])
     if last_frame is not None:
@@ -708,6 +957,16 @@ def build_command(
     args.extend(speed_flags)
     if ref_tokens and ref_tokens != "full":
         args.extend(["--ref-tokens", ref_tokens])
+    if remake:
+        args.extend(["--remake", "on"])
+    if pins:
+        args.extend(["--pins", pins])
+    if keyframe_until and float(keyframe_until) > 0:
+        args.extend(["--keyframe-until", f"{float(keyframe_until):g}"])
+    if controlnet:
+        args.extend(["--controlnet", controlnet])
+    if control:
+        args.extend(["--control", control])
     return args
 
 
@@ -720,9 +979,14 @@ def _tail(text: str, limit: int = 1600) -> str:
 # 会返回最终视频潜空间 [24, t, h/16, w/16]。同时省掉「写 mp4 再解码回来」。
 
 def native_library(executable: Path) -> Path | None:
-    """tela 运行时 bin 目录里的原生库；没有就返回 None（说明这份引擎是 CLI-only）。"""
+    """tela 运行时 bin 目录里的原生库；没有就返回 None（说明这份引擎是 CLI-only）。
+
+    0.5.4 及更早叫 h3.dll / libh3.so（符号 h3_*）；0.5.23 起改叫 tela.dll / libtela.so（符号 tela_*）。
+    两代都在时优先 h3.dll（0.5.4 的 h3.dll 已实测可用）。
+    """
     bin_dir = Path(executable).parent
-    for name in ("h3.dll", "libh3.so"):
+    names = ("h3.dll", "tela.dll") if os.name == "nt" else ("libh3.so", "libtela.so")
+    for name in names:
         candidate = bin_dir / name
         if candidate.is_file():
             return candidate
@@ -731,6 +995,40 @@ def native_library(executable: Path) -> Path | None:
 
 def native_available(executable: Path) -> bool:
     return native_library(executable) is not None
+
+
+_NATIVE_PROBE_CACHE: dict[tuple[str, float, int], tuple[bool, str]] = {}
+
+
+def native_probe(executable: Path, env: dict | None = None) -> tuple[bool, str]:
+    """真的把原生库加载起来，问 abi 版本和结构体尺寸；对不上就返回 (False, 原因)。
+
+    只加载库、不渲染、不吃显存（一两秒）；结果按「库文件 + 修改时间 + 大小」缓存。
+    插件用它在开跑前决定走原生接口还是命令行，免得渲染到一半才发现库对不上。
+    """
+    library = native_library(executable)
+    if library is None:
+        return False, "bin 目录里没有原生库"
+    try:
+        stat = library.stat()
+    except OSError as error:
+        return False, f"读不到原生库：{error}"
+    key = (str(library), stat.st_mtime, stat.st_size)
+    if key in _NATIVE_PROBE_CACHE:
+        return _NATIVE_PROBE_CACHE[key]
+    worker = Path(__file__).with_name("abi_worker.py")
+    try:
+        process = subprocess.run(
+            [sys.executable, str(worker), "--probe", str(Path(executable).parent), library.name],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+            creationflags=CREATE_NO_WINDOW, env={**os.environ, **env} if env else None)
+        text = (process.stdout or "") + (process.stderr or "")
+        ok = process.returncode == 0
+        result = (ok, "" if ok else _tail(text, 400).strip())
+    except (OSError, subprocess.TimeoutExpired) as error:
+        result = (False, f"探测原生库失败：{error}")
+    _NATIVE_PROBE_CACHE[key] = result
+    return result
 
 
 _LATENT_CANVAS_CACHE: dict[tuple[str, float, int], bool] = {}
@@ -761,7 +1059,7 @@ def supports_latent_canvas(executable: Path) -> bool:
     """
     if "latent.safetensors>" in cached_help(executable).replace(" ", ""):
         return True
-    library = Path(executable).parent / "h3.dll"
+    library = native_library(executable) or (Path(executable).parent / "h3.dll")
     parts = []
     for path in (Path(executable), library):
         try:
@@ -823,6 +1121,7 @@ def split_refs(refs: list[str]) -> tuple[list[str], list[str], list[str]]:
     """按扩展名把 --ref 拆成 参考图 / 参考视频 / 参考音频（和 tela CLI 的判法一致）。"""
     pictures, guides, audios = [], [], []
     for item in refs:
+        item = strip_ref_modifiers(item)
         suffix = Path(item).suffix.lower()
         if suffix in _PICTURE_EXT:
             pictures.append(item)
@@ -1067,7 +1366,8 @@ def _ascii_option_paths(options: list[str], work: Path) -> list[str]:
 def render_via_abi(*, executable: Path, args: list[str], prompt: str, width: int, height: int,
                    frames: int, seed: int, cfg: float, output: Path, log_path: Path,
                    env: dict | None = None, progress=None, read_limit: int = 0,
-                   work: Path | None = None, extra_options: list[str] = ()) -> dict:
+                   work: Path | None = None, extra_options: list[str] = (),
+                   prompt_neg: str = "") -> dict:
     """用原生接口跑一次渲染，返回画面 / 声音 / 潜空间。
 
     返回 dict: images(IMAGEnp) audio(dict) latent(numpy [24,t,h,w]) frames/width/height/timings
@@ -1077,6 +1377,9 @@ def render_via_abi(*, executable: Path, args: list[str], prompt: str, width: int
     work = Path(work or output.parent)
     work.mkdir(parents=True, exist_ok=True)
     options, refs = cli_to_engine_options(args)
+    if any(strip_ref_modifiers(ref) != ref for ref in refs):
+        log("原生接口不支持参考修饰符（:match / :w… / :prompt），已忽略；"
+            "需要修饰符就设环境变量 H3_TELA_CLI=1 走命令行。")
     pictures, guides, audios = split_refs(refs)
     runtime_root = Path(executable).parent.parent
     tokenizer = runtime_root / "assets" / "qwen2-tokenizer"
@@ -1086,10 +1389,12 @@ def render_via_abi(*, executable: Path, args: list[str], prompt: str, width: int
     # 原生接口按 ANSI 打开文件：中文目录（loras\H3\加速）会读不到，先换成英文别名
     options = _ascii_option_paths(options, work)
 
+    library = native_library(executable)
     config = {
         "bin": str(Path(executable).parent),
+        "library": library.name if library else None,
         "options": options,
-        "prompt": prompt, "prompt_neg": "",
+        "prompt": prompt, "prompt_neg": prompt_neg,
         "width": int(width), "height": int(height), "frames": int(frames),
         "seed": int(seed), "cfg": float(cfg), "steps": 0,
         "pictures": [{"path": str(pictures_item)} for pictures_item in pictures],

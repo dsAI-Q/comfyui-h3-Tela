@@ -1,4 +1,4 @@
-"""调用 tela 自带的原生接口（h3.dll / libh3.so）跑一次渲染。
+"""调用 tela 自带的原生接口跑一次渲染（0.5.4 及更早：h3.dll / libh3.so + h3_*；0.5.23 起：tela.dll / libtela.so + tela_*）。
 
 为什么不用 CLI：tela 的命令行只能把成片存成 mp4/png，**潜空间（latent）拿不出来**；
 只有原生接口的 `h3_outputs.latent` 会返回最终视频潜空间。顺带还能省掉
@@ -9,7 +9,7 @@
 引擎崩了只会带走这个子进程，不会把 ComfyUI 一起弄死。
 
 config.json（全部由父进程准备好，路径都是绝对路径）：
-    bin             tela 运行时的 bin 目录（h3.dll 所在）
+    bin             tela 运行时的 bin 目录（h3.dll / tela.dll 所在）
     options         ["key=value", ...] 引擎参数（和 CLI 的 --key value 一一对应）
     prompt / prompt_neg / width / height / frames / seed / cfg
     pictures        [{"path": png}]                    参考图 <Picture 1..N>
@@ -141,31 +141,57 @@ STAGES = {0: "encode", 1: "encode", 2: "sample", 3: "block", 4: "step", 5: "deco
 
 
 # --------------------------------------------------------------------- 引擎
+def _library_and_prefix(bin_dir: str, requested: str | None = None) -> tuple[str, str]:
+    """bin 目录里用哪个原生库、符号前缀是什么。
+
+    0.5.4 及更早：h3.dll / libh3.so，符号 h3_*；0.5.23 起改叫 tela.dll / libtela.so，符号 tela_*。
+    两代都在时优先 h3.dll（0.5.4 的 h3.dll 已实测可用）。
+    """
+    names = (("h3.dll", "h3_"), ("tela.dll", "tela_")) if sys.platform == "win32" \
+        else (("libh3.so", "h3_"), ("libtela.so", "tela_"))
+    if requested:
+        for name, prefix in names:
+            if name == requested:
+                return name, prefix
+    for name, prefix in names:
+        if os.path.isfile(os.path.join(bin_dir, name)):
+            return name, prefix
+    raise RuntimeError(f"{bin_dir} 里没有原生库（h3.dll / tela.dll / libh3.so / libtela.so）")
+
+
 class Engine:
-    def __init__(self, bin_dir: str):
+    def __init__(self, bin_dir: str, library: str | None = None):
+        name, prefix = _library_and_prefix(bin_dir, library)
+        self.library, self.prefix = name, prefix
+        path = os.path.join(bin_dir, name)
         if sys.platform == "win32":
             os.add_dll_directory(bin_dir)
             os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
-            self.lib = ctypes.WinDLL(os.path.join(bin_dir, "h3.dll"))
+            self.lib = ctypes.WinDLL(path)
         else:
-            self.lib = ctypes.CDLL(os.path.join(bin_dir, "libh3.so"))
+            self.lib = ctypes.CDLL(path)
         lib = self.lib
-        lib.h3_abi_version.restype = ctypes.c_uint32
-        lib.h3_inputs_bytes.restype = c_size_t
-        lib.h3_outputs_bytes.restype = c_size_t
-        lib.h3_picture_bytes.restype = c_size_t
-        lib.h3_video_bytes.restype = c_size_t
-        lib.h3_output_spec_bytes.restype = c_size_t
-        lib.h3_error.restype = c_char_p
-        lib.h3_error.argtypes = [c_void_p]
-        lib.h3_open_ex.restype = c_void_p
-        lib.h3_open_ex.argtypes = [POINTER(c_char_p), c_int, c_void_p, c_void_p]
-        lib.h3_render.restype = c_int
-        lib.h3_render.argtypes = [c_void_p, ctypes.c_void_p, POINTER(Outputs)]
-        lib.h3_close.argtypes = [c_void_p]
-        lib.h3_get_output_spec.restype = c_int
-        lib.h3_get_output_spec.argtypes = [c_void_p, POINTER(OutputSpec)]
-        self.abi = int(lib.h3_abi_version())
+
+        def fn(symbol: str):
+            try:
+                return getattr(lib, prefix + symbol)
+            except AttributeError as error:
+                raise RuntimeError(f"{name} 里没有 {prefix}{symbol}：这份引擎的原生接口和插件对不上") from error
+
+        self._fn = fn
+        fn("abi_version").restype = ctypes.c_uint32
+        for symbol in ("inputs", "outputs", "picture", "video", "output_spec"):
+            fn(symbol + "_bytes").restype = c_size_t
+        fn("error").restype = c_char_p
+        fn("error").argtypes = [c_void_p]
+        fn("open_ex").restype = c_void_p
+        fn("open_ex").argtypes = [POINTER(c_char_p), c_int, c_void_p, c_void_p]
+        fn("render").restype = c_int
+        fn("render").argtypes = [c_void_p, ctypes.c_void_p, POINTER(Outputs)]
+        fn("close").argtypes = [c_void_p]
+        fn("get_output_spec").restype = c_int
+        fn("get_output_spec").argtypes = [c_void_p, POINTER(OutputSpec)]
+        self.abi = int(fn("abi_version")())
         if self.abi not in (4, 5):
             raise RuntimeError(
                 f"这个 tela 的原生接口是 abi v{self.abi}，本插件只认 v4/v5。"
@@ -178,13 +204,24 @@ class Engine:
         self._progress = None
 
     def check_sizes(self) -> None:
-        lib = self.lib
         pairs = [
-            ("h3_inputs", ctypes.sizeof(self.Inputs), lib.h3_inputs_bytes()),
-            ("h3_outputs", ctypes.sizeof(Outputs), lib.h3_outputs_bytes()),
-            ("h3_picture", ctypes.sizeof(self.Picture), lib.h3_picture_bytes()),
-            ("h3_video", ctypes.sizeof(self.Video), lib.h3_video_bytes()),
+            ("inputs", ctypes.sizeof(self.Inputs), self._fn("inputs_bytes")()),
+            ("outputs", ctypes.sizeof(Outputs), self._fn("outputs_bytes")()),
+            ("picture", ctypes.sizeof(self.Picture), self._fn("picture_bytes")()),
+            ("video", ctypes.sizeof(self.Video), self._fn("video_bytes")()),
+            ("output_spec", ctypes.sizeof(OutputSpec), self._fn("output_spec_bytes")()),
         ]
+        # 进度事件 / 音频引用：引擎导出同名 *_bytes 才比（0.5.4 没有 audio_ref）
+        for symbol, mine in (("progress_event", ctypes.sizeof(ProgressEvent)),
+                             ("audio_ref", ctypes.sizeof(AudioRefV5))):
+            if symbol == "audio_ref" and not self.v5:
+                continue
+            try:
+                size_fn = self._fn(symbol + "_bytes")
+            except RuntimeError:
+                continue
+            size_fn.restype = c_size_t
+            pairs.append((symbol, mine, int(size_fn())))
         bad = [f"{n}: python {a} != engine {b}" for n, a, b in pairs if a != b]
         if bad:
             raise RuntimeError("原生接口结构体对不上，插件需要更新：" + "；".join(bad))
@@ -203,9 +240,9 @@ class Engine:
         else:
             callback_fn = None
         pairs = (c_char_p * len(options))(*[str(o).encode("utf-8") for o in options])
-        self.handle = self.lib.h3_open_ex(pairs, len(options), callback_fn, None)
+        self.handle = self._fn("open_ex")(pairs, len(options), callback_fn, None)
         if not self.handle:
-            raise RuntimeError(self.lib.h3_error(None).decode("utf-8", "replace"))
+            raise RuntimeError(self._fn("error")(None).decode("utf-8", "replace"))
 
     def _on_progress(self, event):
         now = time.time()
@@ -227,19 +264,19 @@ class Engine:
 
     def render(self, inputs):
         outputs = Outputs()
-        code = self.lib.h3_render(self.handle, ctypes.byref(inputs), ctypes.byref(outputs))
+        code = self._fn("render")(self.handle, ctypes.byref(inputs), ctypes.byref(outputs))
         if code != 0:
-            raise RuntimeError(self.lib.h3_error(self.handle).decode("utf-8", "replace"))
+            raise RuntimeError(self._fn("error")(self.handle).decode("utf-8", "replace"))
         return outputs
 
     def spec(self):
         spec = OutputSpec()
-        self.lib.h3_get_output_spec(self.handle, ctypes.byref(spec))
+        self._fn("get_output_spec")(self.handle, ctypes.byref(spec))
         return spec
 
     def close(self):
         if self.handle:
-            self.lib.h3_close(self.handle)
+            self._fn("close")(self.handle)
             self.handle = None
 
 
@@ -389,7 +426,7 @@ def main(config_path: str) -> int:
     os.makedirs(out_dir, exist_ok=True)
     report = {"ok": False, "error": ""}
     try:
-        engine = Engine(config["bin"])
+        engine = Engine(config["bin"], config.get("library"))
         engine.check_sizes()
         report["abi"] = engine.abi
         engine.open(config["options"], config.get("progress"), int(config.get("steps") or 0))
@@ -449,7 +486,21 @@ def _write_outputs(outputs, spec, out_dir: str) -> dict:
     return result
 
 
+def probe(bin_dir: str, library: str | None = None) -> int:
+    """只把原生库加载起来，问 abi 版本和结构体尺寸；不渲染、不吃显存。父进程用它决定走原生还是命令行。"""
+    engine = Engine(bin_dir, library)
+    engine.check_sizes()
+    print(json.dumps({"ok": True, "library": engine.library, "prefix": engine.prefix, "abi": engine.abi},
+                     ensure_ascii=False))
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--probe":
+        if len(sys.argv) < 3:
+            print("usage: abi_worker.py --probe <bin_dir> [library]", file=sys.stderr)
+            raise SystemExit(2)
+        raise SystemExit(probe(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None))
     if len(sys.argv) < 2:
         print("usage: abi_worker.py <config.json>", file=sys.stderr)
         raise SystemExit(2)
